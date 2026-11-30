@@ -39,6 +39,7 @@
     <nav class="tab-bar">
       <button class="tab active" data-tab="nodes">节点树</button>
       <button class="tab" data-tab="assets">资源缓存</button>
+      <button class="tab" data-tab="trace">加载溯源</button>
     </nav>
 
     <!-- 视图：节点树 -->
@@ -59,15 +60,21 @@
     <!-- 视图：资源缓存 -->
     <main id="view-assets" class="layout view">
       <section class="pane tree-pane assets-tree-pane">
+        <!-- 每组「标签 + 按钮」包在 .subbar-group 里，窄窗口下折行时整组一起换行 -->
         <div class="assets-subbar">
-          <span class="subbar-label">分组：</span>
-          <button class="seg active" data-groupby="type">类型</button>
-          <button class="seg" data-groupby="bundle">Bundle</button>
-          <button class="seg" data-groupby="dynamicAtlas">动态图集</button>
-          <span class="subbar-sep"></span>
-          <span class="subbar-label">排序：</span>
-          <button class="seg active" data-sort="default">默认</button>
-          <button class="seg" data-sort="memory">内存</button>
+          <span class="subbar-group">
+            <span class="subbar-label">分组：</span>
+            <button class="seg active" data-groupby="type">类型</button>
+            <button class="seg" data-groupby="bundle">Bundle</button>
+            <button class="seg" data-groupby="dynamicAtlas">动态图集</button>
+            <button class="seg" data-groupby="remote">远程</button>
+          </span>
+          <span class="subbar-group">
+            <span class="subbar-sep"></span>
+            <span class="subbar-label">排序：</span>
+            <button class="seg active" data-sort="default">默认</button>
+            <button class="seg" data-sort="memory">内存</button>
+          </span>
         </div>
         <div id="assets-tree" class="tree" aria-label="资源缓存">
           <div class="placeholder">点击「刷新」读取资源缓存…</div>
@@ -79,6 +86,41 @@
           <div class="placeholder">在左侧选择一个资源查看详情</div>
         </div>
       </aside>
+    </main>
+
+    <!-- 视图：加载溯源（某个资源是被谁、经哪条依赖链加载的） -->
+    <main id="view-trace" class="layout view">
+      <section class="pane trace-pane">
+        <div class="assets-subbar">
+          <span class="subbar-group trace-query-group">
+            <span class="subbar-label">查：</span>
+            <textarea
+              id="trace-input"
+              class="trace-input"
+              rows="2"
+              placeholder="资源路径 / uuid / URL，多个用空格或换行分隔；留空 = 最近的请求"
+              spellcheck="false"
+            ></textarea>
+            <button id="trace-query" class="btn" title="查询 (Enter)">查询</button>
+          </span>
+          <span class="subbar-group">
+            <span class="subbar-sep"></span>
+            <button id="trace-toggle" class="btn" title="暂停 / 恢复记录">暂停</button>
+            <button id="trace-clear" class="btn" title="清空已经记录的内容">清空</button>
+            <button
+              id="trace-reload"
+              class="btn"
+              title="给页面地址加上 #loadtrace 后刷新：刷新后钩子在页面脚本执行前就装好，启动期的加载也能记到"
+            >
+              从头记录
+            </button>
+          </span>
+        </div>
+        <div id="trace-status" class="trace-status" aria-live="polite"></div>
+        <div id="trace-results" class="tree" aria-label="加载溯源">
+          <div class="placeholder">正在连接…</div>
+        </div>
+      </section>
     </main>
 
     <script type="module" src="/src/panel/panel.ts"></script>

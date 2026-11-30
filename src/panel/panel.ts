@@ -10,6 +10,18 @@ import {
 } from './assets-view';
 import { fetchSceneTree, setNodeField } from './cocos-inspector';
 import { renderDetails, type CommitHandler } from './details';
+import {
+  clearLoadTrace,
+  earlyCaptureApplies,
+  ensureLoadTrace,
+  fetchLoadTraceStatus,
+  fetchPageUrl,
+  fetchRecentLoads,
+  queryLoadTrace,
+  reloadWithEarlyCapture,
+  setLoadTraceEnabled,
+} from './load-trace-inspector';
+import { renderTraceResults, renderTraceStatus, type TracePageInfo } from './load-trace-view';
 import { countNodes, findNodeByUuid, renderTree } from './tree';
 import type {
   AssetPreview,
@@ -17,13 +29,16 @@ import type {
   DynamicAtlas,
   DynamicAtlasFrame,
   DynamicAtlasSnapshot,
+  LoadQueryResult,
+  LoadRecentResult,
+  LoadTraceStatus,
   NodeFieldPath,
   SerializedAsset,
   SerializedNode,
   TreeData,
 } from '../types';
 
-type TabKind = 'nodes' | 'assets';
+type TabKind = 'nodes' | 'assets' | 'trace';
 
 // ===== DOM 引用 =====
 const refreshBtn = document.getElementById('refresh') as HTMLButtonElement | null;
@@ -46,6 +61,13 @@ const assetDetailsEl = document.getElementById('asset-details') as HTMLElement |
 const assetsSplitterEl = document.getElementById('assets-splitter') as HTMLElement | null;
 const viewNodes = document.getElementById('view-nodes');
 const viewAssets = document.getElementById('view-assets');
+
+// 加载溯源视图
+const viewTrace = document.getElementById('view-trace');
+const traceStatusEl = document.getElementById('trace-status') as HTMLElement | null;
+const traceResultsEl = document.getElementById('trace-results') as HTMLElement | null;
+const traceInput = document.getElementById('trace-input') as HTMLTextAreaElement | null;
+const traceToggleBtn = document.getElementById('trace-toggle') as HTMLButtonElement | null;
 
 // ===== 面板状态 =====
 let busy = false;
@@ -73,6 +95,16 @@ let selectedAtlas: { atlasIndex: number; frameIndex: number } | null = null;
 const atlasPreviewCache = new Map<number, { dataUrl: string | null }>();
 const segButtons = document.querySelectorAll<HTMLButtonElement>('[data-groupby]');
 const sortButtons = document.querySelectorAll<HTMLButtonElement>('[data-sort]');
+
+// 加载溯源状态
+let traceStatus: LoadTraceStatus | null = null;
+/** 当前页面地址 + 它在不在 content script 的匹配范围；每次重新连接页面时读一次 */
+let tracePage: TracePageInfo | null = null;
+let traceResult: LoadQueryResult | LoadRecentResult | null = null;
+/** 已展开入口调用栈的行 */
+const traceExpanded = new Set<string>();
+/** 查询框留空时回看最近多少次请求 */
+const TRACE_RECENT = 50;
 
 // 轮询状态
 let polling = false;
@@ -106,14 +138,21 @@ function switchTab(tab: TabKind): void {
   tabButtons.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   viewNodes?.classList.toggle('active', tab === 'nodes');
   viewAssets?.classList.toggle('active', tab === 'assets');
-  // 切到资源 Tab 时立即拉取一次（若尚未加载）
+  viewTrace?.classList.toggle('active', tab === 'trace');
+  // 切到资源 Tab 时立即拉取一次（若尚未加载）；切到加载溯源 Tab 每次都拉（顺带把钩子装上）
   if (tab === 'assets' && !assetSnap) void refresh();
+  if (tab === 'trace') void refresh();
   updatePlaceholder();
 }
 
 function updatePlaceholder(): void {
   if (searchInput) {
-    searchInput.placeholder = activeTab === 'nodes' ? '搜索节点名…' : '搜索资源名/类型…';
+    searchInput.placeholder =
+      activeTab === 'nodes'
+        ? '搜索节点名…'
+        : activeTab === 'trace'
+          ? '搜索加载记录…'
+          : '搜索资源名/类型…';
   }
 }
 
@@ -222,7 +261,13 @@ function rerenderAssetDetails(): void {
   }
   const asset = selectedAssetUuid ? findAsset(assetSnap, selectedAssetUuid) : null;
   const preview = asset && isPreviewable(asset.type) ? previewCache.get(asset.uuid) ?? null : null;
-  renderAssetDetails(assetDetailsEl, asset, () => void refresh(), preview);
+  renderAssetDetails(assetDetailsEl, asset, () => void refresh(), preview, findRemoteBase(asset), traceAsset);
+}
+
+/** 资源所属远程 Bundle 的加载根地址（非远程 Bundle 的资源返回空串） */
+function findRemoteBase(asset: SerializedAsset | null): string {
+  if (!asset || !asset.remoteBundle || !assetSnap) return '';
+  return assetSnap.remoteBundles.find((b) => b.name === asset.remoteBundle)?.base ?? '';
 }
 
 function handleAssetSelect(asset: SerializedAsset): void {
@@ -323,6 +368,8 @@ async function refresh(): Promise<void> {
   try {
     if (activeTab === 'nodes') {
       await refreshNodes(true);
+    } else if (activeTab === 'trace') {
+      await refreshTrace();
     } else {
       // 手动刷新：清空预览缓存（纹理/动态图集可能已变），轮询路径不清空
       previewCache.clear();
@@ -390,6 +437,151 @@ async function refreshDynamicAtlas(): Promise<void> {
   setStatus(polling ? '轮询中' : '已连接', 'ok');
 }
 
+// ===== 加载溯源视图 =====
+/** 查询框里的 token：按空白 / 逗号 / 分号拆分 */
+function traceTokens(): string[] {
+  return (traceInput?.value ?? '')
+    .split(/[\s,;，；]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+/** 拉取钩子状态，并重跑当前查询（查询框留空 = 最近的请求） */
+async function refreshTrace(): Promise<void> {
+  // 已经装过就只读状态，省得每次都把钩子源码发一遍
+  let status = await fetchLoadTraceStatus();
+  if (!status.installed) status = await ensureLoadTrace();
+  traceStatus = status;
+  if (!tracePage) tracePage = await readTracePage();
+  if (!status.installed) {
+    traceResult = null;
+    rerenderTrace();
+    setStatus('页面里没有 cc.assetManager：不是 Cocos 页面，或引擎还没加载完', 'error');
+    return;
+  }
+  const tokens = traceTokens();
+  const result = tokens.length > 0 ? await queryLoadTrace(tokens) : await fetchRecentLoads(TRACE_RECENT);
+  if ('error' in result) {
+    // 查询途中页面刷新了：当作没连上，下一轮重新连
+    traceStatus = null;
+    rerenderTrace();
+    return;
+  }
+  traceResult = result;
+  rerenderTrace();
+  setStatus(status.enabled ? '记录中' : '已暂停', 'ok');
+}
+
+/** 当前页面地址，以及它在不在 content script 的匹配范围（决定"能不能记到启动期"的提示） */
+async function readTracePage(): Promise<TracePageInfo | null> {
+  try {
+    const url = await fetchPageUrl();
+    return { url, earlyApplies: earlyCaptureApplies(url) };
+  } catch {
+    return null;
+  }
+}
+
+function toggleTraceRow(key: string): void {
+  if (traceExpanded.has(key)) traceExpanded.delete(key);
+  else traceExpanded.add(key);
+  rerenderTraceResults();
+}
+
+function rerenderTraceResults(): void {
+  if (!traceResultsEl) return;
+  // 记录并恢复滚动位置（轮询、展开调用栈时不跳动）
+  const scrollTop = traceResultsEl.scrollTop;
+  const rows = renderTraceResults(traceResultsEl, traceResult, {
+    filterText,
+    expanded: traceExpanded,
+    onToggle: toggleTraceRow,
+  });
+  traceResultsEl.scrollTop = scrollTop;
+  setCount(rows);
+}
+
+function rerenderTrace(): void {
+  if (traceStatusEl) renderTraceStatus(traceStatusEl, traceStatus, tracePage);
+  rerenderTraceResults();
+  if (traceToggleBtn) {
+    traceToggleBtn.textContent = traceStatus?.installed && traceStatus.enabled ? '暂停' : '恢复';
+    traceToggleBtn.disabled = !traceStatus?.installed;
+  }
+}
+
+/** 资源详情里点「谁加载的」：带着这个资源的 uuid 跳到加载溯源 Tab */
+function traceAsset(uuid: string): void {
+  if (traceInput) traceInput.value = uuid;
+  // 顶部搜索框里可能还留着资源列表的过滤词，带着它会把这个资源的记录也滤掉
+  if (searchInput) searchInput.value = '';
+  filterText = '';
+  traceExpanded.clear();
+  // switchTab 会触发一次 refresh；已经在加载溯源 Tab 时自己刷
+  if (activeTab === 'trace') void refresh();
+  else switchTab('trace');
+}
+
+async function toggleTrace(): Promise<void> {
+  if (!traceStatus?.installed) return;
+  try {
+    const next = await setLoadTraceEnabled(!traceStatus.enabled);
+    traceStatus = next;
+    rerenderTrace();
+    setStatus(next.installed && next.enabled ? '记录中' : '已暂停', 'ok');
+  } catch (err) {
+    setStatus('切换失败：' + (err instanceof Error ? err.message : String(err)), 'error');
+  }
+}
+
+async function clearTrace(): Promise<void> {
+  try {
+    traceStatus = await clearLoadTrace();
+    traceResult = null;
+    traceExpanded.clear();
+    rerenderTrace();
+    setStatus('已清空', 'ok');
+  } catch (err) {
+    setStatus('清空失败：' + (err instanceof Error ? err.message : String(err)), 'error');
+  }
+}
+
+/**
+ * 页面刷新后钩子和记录都没了。新页面的引擎要过几秒才就绪，隔一会儿再连一次（最多试 4 次）。
+ * 之后要靠轮询或手动查询继续刷新。
+ */
+function reconnectTraceAfterReload(): void {
+  traceStatus = null;
+  tracePage = null;
+  traceResult = null;
+  traceExpanded.clear();
+  rerenderTrace();
+  [1000, 3000, 6000, 10000].forEach((ms) => {
+    window.setTimeout(() => {
+      if (activeTab === 'trace' && !traceStatus?.installed) void refresh();
+    }, ms);
+  });
+}
+
+function bindTraceControls(): void {
+  document.getElementById('trace-query')?.addEventListener('click', () => void refresh());
+  traceInput?.addEventListener('keydown', (e) => {
+    // Enter 查询，Shift+Enter 换行
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void refresh();
+    }
+  });
+  traceToggleBtn?.addEventListener('click', () => void toggleTrace());
+  document.getElementById('trace-clear')?.addEventListener('click', () => void clearTrace());
+  document.getElementById('trace-reload')?.addEventListener('click', () => {
+    reloadWithEarlyCapture();
+    reconnectTraceAfterReload();
+  });
+  // 页面刷新或跳转到别的页面（包括用户自己按 F5）后重新连接
+  chrome.devtools.network.onNavigated.addListener(reconnectTraceAfterReload);
+}
+
 /** 详情面板是否正被编辑（节点树 Tab） */
 function isDetailsEditing(): boolean {
   if (!detailsEl) return false;
@@ -428,6 +620,7 @@ async function pollOnce(): Promise<void> {
   busy = true;
   try {
     if (activeTab === 'nodes') await refreshNodes(false);
+    else if (activeTab === 'trace') await refreshTrace();
     else await refreshAssets();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -462,6 +655,7 @@ function bindSearch(): void {
     if (searchTimer) window.clearTimeout(searchTimer);
     searchTimer = window.setTimeout(() => {
       if (activeTab === 'nodes') rerenderTree();
+      else if (activeTab === 'trace') rerenderTraceResults();
       else rerenderAssetsTree();
     }, 120);
   });
@@ -472,7 +666,7 @@ function bindTabs(): void {
   tabButtons.forEach((b) => {
     b.addEventListener('click', () => {
       const tab = b.dataset.tab;
-      if (tab === 'nodes' || tab === 'assets') switchTab(tab);
+      if (tab === 'nodes' || tab === 'assets' || tab === 'trace') switchTab(tab);
     });
   });
 }
@@ -522,11 +716,11 @@ function bindGroupBy(): void {
   segButtons.forEach((b) => {
     b.addEventListener('click', () => {
       const g = b.dataset.groupby;
-      if (g !== 'type' && g !== 'bundle' && g !== 'dynamicAtlas') return;
+      if (g !== 'type' && g !== 'bundle' && g !== 'dynamicAtlas' && g !== 'remote') return;
       if (g === assetGroupBy) return;
       assetGroupBy = g;
       segButtons.forEach((x) => x.classList.toggle('active', x.dataset.groupby === g));
-      // 切换维度时清空展开记忆（各维度展开键前缀不同：type:/bundle:/atlas:）
+      // 切换维度时清空展开记忆（各维度展开键前缀不同：type:/bundle:/atlas:/remote:）
       expandedGroups.clear();
       // dynamicAtlas 维度：切到时懒拉取（数据源不同，且渲染期实时变化）
       if (g === 'dynamicAtlas') {
@@ -576,6 +770,7 @@ bindSearch();
 bindPollControls();
 bindGroupBy();
 bindSortBy();
+bindTraceControls();
 bindSplitter(splitterEl, layoutEl, SPLIT_KEY, DEFAULT_SPLIT);
 bindSplitter(assetsSplitterEl, viewAssets, 'cocos-devtools:assets-split', 45);
 bindKeys();

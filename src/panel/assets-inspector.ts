@@ -10,10 +10,12 @@ import type {
  * 资源序列化脚本：遍历 cc.assetManager.assets（ICache<Asset>），拍平成纯 JSON。
  *
  * 关键点：
- * - assets 是 ICache，有 forEach((asset, key) => ...)，key 是 uuid
- * - 引用计数：3.x 在 asset._reference（release-manager 读取），做兜底
+ * - assets 是 ICache，有 forEach((asset, key) => ...)，key 是 uuid（loadRemote 的资源则是 URL）
+ * - 引用计数：3.x 字段为 asset._ref（公开 getter 为 refCount），做兜底
  * - 类型：constructor.name（如 'Texture'），去掉可能的命名空间前缀
  * - 依赖：3.x 用 dependUtil.get(uuid).deps（uuid 数组），做兜底
+ * - 远程资源：URL 直载的缓存 key / _uuid 就是 URL；远程 Bundle 看 bundle.base
+ *   和 downloader.remoteBundles（判定规则见脚本内「远程资源识别」）
  */
 const SERIALIZE_ASSETS_SCRIPT = `
 (function () {
@@ -102,6 +104,14 @@ const SERIALIZE_ASSETS_SCRIPT = `
           w = asset.width || 0;
           h = asset.height || 0;
           return Math.round(w * h * 4);                        // 默认 RGBA8
+        case 'ImageAsset': {
+          // loadRemote 加载的远程图片进缓存的是 ImageAsset（不是 Texture/SpriteFrame）。
+          // 普通图片按 RGBA8（宽×高×4）；压缩格式（pvr/pkm/astc）交给 FormatSize 按块计费。
+          w = asset.width || 0;
+          h = asset.height || 0;
+          if (asset.isCompressed && typeof asset.format === 'number') return getTextureSize(asset.format, w, h);
+          return Math.round(w * h * 4);
+        }
         case 'AudioBuffer':
           // length=样本数, _channels=声道数, 每样本 f32=4 字节
           return Math.round((asset.length || 0) * 4 * (asset.numberOfChannels || asset._channels || 2));
@@ -132,21 +142,82 @@ const SERIALIZE_ASSETS_SCRIPT = `
     }
   }
 
+  // ===== 远程资源识别 =====
+  // 引擎里"远程加载"有两种（3.5.2，cocos/core/asset-manager/）：
+  // 1) 远程 Bundle：构建时勾选"配置为远程包"（名字记在 assetManager.downloader.remoteBundles，
+  //    实际地址 = remoteServerAddress + 'remote/' + 名字），或 loadBundle 直接传完整地址。
+  //    bundle.base（= config.base）是它的加载根目录：绝对地址 / 'remote/<名字>/'；
+  //    本地 Bundle 则是 'assets/<名字>/'。
+  // 2) URL 直载：assetManager.loadRemote(url)。引擎用 URL 本身做缓存 key 和 _uuid
+  //    （asset-manager.ts 的 assets.has(url)、factory.create 里的 result._uuid = id），
+  //    不属于任何 Bundle。
+  // 注意：这段脚本在 TS 模板字符串里，正则一律不写反斜杠转义（会被模板字符串吃掉）。
+  function isAbsoluteUrl(s) {
+    var i = s.indexOf('://');
+    if (i <= 0) return false;
+    return /^[a-z][a-z0-9+.-]*$/i.test(s.slice(0, i));
+  }
+  function isRemoteBundle(name, base, remoteNames) {
+    return remoteNames.indexOf(name) !== -1
+      || isAbsoluteUrl(base)
+      || base.indexOf('remote/') === 0
+      || base.indexOf('./remote/') === 0;
+  }
+
+  var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  // URL 直载判定：缓存 key 不属于任何 Bundle、不是标准 uuid，且形如地址
+  // （带协议头 / 含路径 / 带扩展名）。引擎内置资源用的是 'default_sprite_splash'
+  // 这类普通标识符，不会被误判。
+  function isUrlKey(key) {
+    if (!key || UUID_RE.test(key) || uuidToBundle[key]) return false;
+    return /^[a-z][a-z0-9+.-]*:/i.test(key)
+      || key.indexOf('/') >= 0
+      || /[.][a-z0-9]{1,8}([?#].*)?$/i.test(key);
+  }
+  // URL 直载资源的可读名：取地址里的文件名（去掉 query/hash）；data: 地址取到 MIME 为止
+  function urlFileName(url) {
+    var s = url;
+    if (/^data:/i.test(url)) {
+      var comma = url.indexOf(',');
+      return comma > 0 ? url.slice(5, comma) : 'data';
+    }
+    var q = s.search(/[?#]/);
+    if (q >= 0) s = s.slice(0, q);
+    var slash = s.lastIndexOf('/');
+    return slash >= 0 ? s.slice(slash + 1) : s;
+  }
+  // 过长的地址截短（如 data: 的 base64 内联图），避免快照体积膨胀
+  function shortUrl(url) {
+    if (/^data:/i.test(url)) {
+      var comma = url.indexOf(',');
+      return comma > 0 ? url.slice(0, comma) + ',…' : url;
+    }
+    return url.length > 2000 ? url.slice(0, 2000) + '…' : url;
+  }
+
   // 建立 uuid -> {bundleName, path} 倒排索引：
   // 遍历每个已加载 bundle 的 config.assetInfos（uuid → info），其中 info 含 path
   // （资源的相对路径，如 'textures/hero'）。资源的 _name 通常为空，path 才是人能读的名字。
   var uuidToBundle = {};
   var uuidToPath = {};
+  var uuidToRemote = {};      // uuid → 收录它的远程 Bundle 名
+  var remoteBundles = [];     // 已加载的远程 Bundle：{ name, base }
   try {
+    var remoteNames = (am.downloader && am.downloader.remoteBundles) || [];
     am.bundles.forEach(function (bundle) {
       if (!bundle) return;
       var bName = bundle.name;
+      var cfg = bundle.config;
+      var base = (cfg && cfg.base) || '';
+      var remote = isRemoteBundle(bName, base, remoteNames);
+      if (remote) remoteBundles.push({ name: bName, base: base });
       try {
-        var infos = bundle.config && bundle.config.assetInfos;
+        var infos = cfg && cfg.assetInfos;
         if (infos && typeof infos.forEach === 'function') {
           infos.forEach(function (info, uuid) {
             if (!uuid) return;
             uuidToBundle[uuid] = bName;
+            if (remote) uuidToRemote[uuid] = bName;
             // info 可能是 { uuid, path, ... } 或 IAssetInfo，取 path 作为可读名
             if (info && info.path) uuidToPath[uuid] = info.path;
           });
@@ -155,9 +226,11 @@ const SERIALIZE_ASSETS_SCRIPT = `
     });
   } catch (e) {}
 
-  function getDisplayName(asset, uuid) {
-    // 优先用 _name（少数资源有）；否则用 config 里的 path；都没有就用 uuid 短码
+  function getDisplayName(asset, uuid, isUrl) {
+    // 优先用 _name（少数资源有）；URL 直载用地址里的文件名（完整地址在面板悬停提示/详情里）；
+    // 否则用 config 里的 path；都没有就用 uuid 短码
     if (asset && asset.name) return asset.name;
+    if (isUrl) return urlFileName(uuid) || uuid;
     if (uuidToPath[uuid]) return uuidToPath[uuid];
     if (uuid) return uuid.length > 8 ? uuid.slice(0, 8) + '…' : uuid;
     return '(unnamed)';
@@ -169,13 +242,16 @@ const SERIALIZE_ASSETS_SCRIPT = `
   cache.forEach(function (asset, key) {
     if (!asset) return;
     var uuid = asset._uuid || key || '';
+    var isUrl = isUrlKey(uuid);
     var info = {
       uuid: uuid,
-      name: getDisplayName(asset, uuid),
+      name: getDisplayName(asset, uuid, isUrl),
       type: getType(asset),
       refCount: getRefCount(asset),
       depCount: getDepCount(uuid),
       bundle: uuidToBundle[uuid] || '(unbundled)',
+      url: isUrl ? shortUrl(uuid) : '',
+      remoteBundle: isUrl ? '' : (uuidToRemote[uuid] || ''),
       memory: getMemory(asset)
     };
     list.push(info);
@@ -185,7 +261,13 @@ const SERIALIZE_ASSETS_SCRIPT = `
     bundleGroups[info.bundle].push(info);
   });
 
-  return { assets: list, groups: groups, bundleGroups: bundleGroups, total: list.length };
+  return {
+    assets: list,
+    groups: groups,
+    bundleGroups: bundleGroups,
+    remoteBundles: remoteBundles,
+    total: list.length
+  };
 })();
 `;
 
@@ -233,10 +315,11 @@ export function fetchAssets(): Promise<AssetSnapshot> {
           return;
         }
         const snap = result as AssetSnapshot;
-        if (!snap || typeof snap !== 'object' || !Array.isArray(snap.assets)) {
+        if (!Array.isArray(snap.assets)) {
           reject(new Error('资源数据格式不符合预期'));
           return;
         }
+        if (!Array.isArray(snap.remoteBundles)) snap.remoteBundles = [];
         resolve(snap);
       }
     );
@@ -272,6 +355,7 @@ export function releaseAsset(uuid: string): Promise<ReleaseResult> {
  * - getHtmlElementObj()（web 端从图片加载的纹理，level-0 通常是 HTMLImageElement）
  * - image.data / mipmaps[0].data（ImageAsset 持有的 HTML 元素）
  * SpriteFrame：先取底层 texture，再按 _rect 裁剪只显示帧区域。
+ * ImageAsset（loadRemote 的远程图片）：图源在 asset.data。
  * 压缩纹理（ASTC/ETC2 等）level-0 非 HTML 元素，所有路径拿不到 → 返回 dataUrl:null。
  * 缩到 maxDim 再 toDataURL，控制 dataURL 体积（几十~几百 KB）。
  */
@@ -286,22 +370,29 @@ const EXTRACT_PREVIEW_SCRIPT = `
   if (!asset) return null;
 
   var cls = (asset.constructor && asset.constructor.name) || '';
-  var tex = asset;
-  var rect = null;
-  // SpriteFrame：取底层纹理 + 裁剪区域
-  if (cls === 'SpriteFrame') {
-    tex = asset.texture || asset._texture;
-    var r = asset._rect || asset.rect;
-    if (tex && r) rect = r;
-    if (!tex) return { uuid: UUID, width: 0, height: 0, dataUrl: null };
-    cls = (tex.constructor && tex.constructor.name) || '';
-  }
-
-  // 取 HTML 图像源（多种路径兜底）
   var src = null;
-  try { if (typeof tex.getHtmlElementObj === 'function') src = tex.getHtmlElementObj(); } catch (e) {}
-  if (!src && tex.image && tex.image.data) src = tex.image.data;
-  if (!src && tex.mipmaps && tex.mipmaps[0] && tex.mipmaps[0].data) src = tex.mipmaps[0].data;
+  var rect = null;
+  if (cls === 'ImageAsset') {
+    // ImageAsset（loadRemote 加载的远程图片就是这种，本身不是 Texture）：
+    // 图源在 asset.data（HTMLImageElement / ImageBitmap 等）。
+    // 压缩格式（pvr/pkm/astc）的 data 是 ArrayBuffer，没有宽高，走下面的失败分支。
+    try { src = asset.data || null; } catch (e) { src = null; }
+  } else {
+    var tex = asset;
+    // SpriteFrame：取底层纹理 + 裁剪区域
+    if (cls === 'SpriteFrame') {
+      tex = asset.texture || asset._texture;
+      var r = asset._rect || asset.rect;
+      if (tex && r) rect = r;
+      if (!tex) return { uuid: UUID, width: 0, height: 0, dataUrl: null };
+      cls = (tex.constructor && tex.constructor.name) || '';
+    }
+
+    // 取 HTML 图像源（多种路径兜底）
+    try { if (typeof tex.getHtmlElementObj === 'function') src = tex.getHtmlElementObj(); } catch (e) {}
+    if (!src && tex.image && tex.image.data) src = tex.image.data;
+    if (!src && tex.mipmaps && tex.mipmaps[0] && tex.mipmaps[0].data) src = tex.mipmaps[0].data;
+  }
   if (!src) return { uuid: UUID, width: 0, height: 0, dataUrl: null };
 
   var srcW = src.naturalWidth || src.width || 0;

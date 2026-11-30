@@ -116,8 +116,23 @@ export interface SerializedAsset {
   depCount: number;
   /** 所属 bundle 名（无法判定归属时为 '(unbundled)'） */
   bundle: string;
+  /**
+   * URL 直载的完整地址（assetManager.loadRemote 的 url，引擎用它做缓存 key 和 _uuid）。
+   * 非 URL 直载为 ''。过长的地址（如 data: 内联图）会被截短。
+   */
+  url: string;
+  /** 所属远程 Bundle 名（资源被远程 Bundle 收录时有值，否则为 ''） */
+  remoteBundle: string;
   /** 估算的占用内存（字节）。仅对常见类型（Texture/Audio 等）精确估算，其余为 0 */
   memory: number;
+}
+
+/** 已加载的远程 Bundle（构建时配置为远程包，或 loadBundle 直接传了完整地址） */
+export interface RemoteBundle {
+  /** Bundle 名 */
+  name: string;
+  /** 加载根地址（bundle.base，如 'https://cdn.xxx.com/game/testBundle/'） */
+  base: string;
 }
 
 /** 资源序列化结果：扁平资源数组 + 按类型分组的映射 */
@@ -128,6 +143,8 @@ export interface AssetSnapshot {
   groups: Record<string, SerializedAsset[]>;
   /** bundle 名 → 该 bundle 的资源数组（用于按 bundle 分组） */
   bundleGroups: Record<string, SerializedAsset[]>;
+  /** 已加载的远程 Bundle（「远程」维度按它分组，详情显示加载根地址） */
+  remoteBundles: RemoteBundle[];
   /** 资源总数 */
   total: number;
 }
@@ -187,4 +204,106 @@ export interface DynamicAtlasSnapshot {
   /** 图集列表 */
   atlases: DynamicAtlas[];
 }
+
+// ===== 加载溯源（某个资源是被谁、经哪条依赖链加载的）相关类型 =====
+// 数据由 src/inject/load-trace.js 里的钩子产生，都是纯 JSON
+
+/** 一次请求触及某个资源时的状态 */
+export type LoadState =
+  | 'parsed' // 真正解析了
+  | 'merged' // 并入在途的加载（和别的请求撞上，共用那一次）
+  | 'reused' // 复用已解析结果
+  | 'cached' // 命中缓存，没有解析
+  | 'preload'; // 只下载、不解析的预加载
+
+/** 某个资源被某次根请求带到的一条记录 */
+export interface LoadTouch {
+  /** 根请求序号（同一次 loadAny / preloadAny 调用带出的所有资源相同） */
+  tid: number;
+  /** 根请求的发起时间（毫秒时间戳；根请求记录已被淘汰时为 0） */
+  time: number;
+  state: LoadState;
+  /** 根请求的调用写法，如 load(hall:prefab/X) / preloadDir(hall:images) */
+  request: string;
+  /** 从根请求的资源一路到目标资源的依赖链（显示名）；null 表示那一层没有记录 */
+  chain: Array<string | null>;
+  /** true = 目标资源自己就是根请求 */
+  isRoot: boolean;
+  /** true = 根请求记录已不在（超过保留上限被淘汰，或是安装钩子之前发起的） */
+  missingRoot: boolean;
+  /** 入口调用栈在所属结果的 stacks 里的下标；-1 = 没有调用栈 */
+  stack: number;
+}
+
+/** 同一个资源（按显示名归组，不同 uuid 写法并在一起）的全部记录 */
+export interface LoadGroup {
+  /** 显示名，如 hall:images/a (SpriteFrame) */
+  name: string;
+  /** 记录条数 */
+  total: number;
+  /** 记录数超过回传上限时只带回了前面几条 */
+  truncated: boolean;
+  /** 按时间升序 */
+  touches: LoadTouch[];
+}
+
+/** 最近的一次根请求（recent 用） */
+export interface LoadRecentItem {
+  tid: number;
+  time: number;
+  /** 根请求的调用写法 */
+  request: string;
+  /** 入口调用栈在 stacks 里的下标 */
+  stack: number;
+}
+
+/** 一个 token 的查询结果 */
+export interface LoadTokenResult {
+  token: string;
+  /** 是否解析出了资源（路径或 uuid） */
+  resolved: boolean;
+  /** resolved=false 或没有任何记录时的提示 */
+  note: string;
+  groups: LoadGroup[];
+  /** 总条数超过回传上限 */
+  truncated: boolean;
+  /** 请求参数里直接写了这个 token、但没有带起上面任何资源的根请求（失败的请求、只下载没解析的预加载） */
+  related: LoadRecentItem[];
+}
+
+/** query 的返回：调用栈统一去重放在 stacks 里，各行只带下标 */
+export interface LoadQueryResult {
+  stacks: string[];
+  tokens: LoadTokenResult[];
+}
+
+/** recent 的返回 */
+export interface LoadRecentResult {
+  stacks: string[];
+  /** 新的在前 */
+  items: LoadRecentItem[];
+}
+
+/** 钩子未安装时 query / recent 的返回 */
+export interface LoadNotInstalled {
+  error: 'NOT_INSTALLED';
+}
+
+/** 钩子状态 */
+export type LoadTraceStatus =
+  // 未安装；hasEngine = 页面里是否已有 cc.assetManager
+  | { installed: false; hasEngine: boolean }
+  | {
+      installed: true;
+      /** 是否在记录 */
+      enabled: boolean;
+      /** 保留着的根请求条数 */
+      roots: number;
+      /** 记录过的资源键个数 */
+      assets: number;
+      /** 开始记录的时间（毫秒时间戳） */
+      since: number;
+      /** 因超过保留上限被淘汰的根请求条数 */
+      evicted: number;
+    };
 

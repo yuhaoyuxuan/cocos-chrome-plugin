@@ -777,8 +777,11 @@ body {
   margin-left: 4px;
 }
 
-/* 释放按钮 */
+/* 资源详情底部的按钮排（释放 / 谁加载的） */
 .release-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 14px;
 }
 
@@ -859,12 +862,14 @@ body {
   white-space: nowrap;
 }
 
-/* 资源视图顶部分组切换条 */
+/* 资源视图顶部分组切换条。
+   窄窗口下允许整体折行（配合按钮/标签的 nowrap），避免把控件压窄成竖排文字 */
 .assets-subbar {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   padding: 4px 10px;
   background: var(--bg-alt);
   border-bottom: 1px solid var(--border);
@@ -873,9 +878,18 @@ body {
 .subbar-label {
   color: var(--fg-dim);
   font-size: 11px;
+  white-space: nowrap;
 }
 
-/* 分段按钮（类型 / Bundle） */
+/* 「标签 + 按钮」一组：窄窗口折行时整组一起换行，不会出现标签和按钮分家 */
+.subbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* 分段按钮（类型 / Bundle / 动态图集 / 远程） */
 .seg {
   background: #2d2d2d;
   color: var(--fg-dim);
@@ -884,6 +898,7 @@ body {
   padding: 2px 10px;
   font: inherit;
   font-size: 11px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -906,9 +921,197 @@ body {
   background: var(--border);
 }
 
-/* 资源行的次要信息（bundle 名 或 类型名） */
+/* 资源行的次要信息（bundle 名 或 类型名）。
+   margin-right 保证名字过长、把 ref 挤到紧挨着时（此时 ref 的 auto 左边距为 0）仍留有间隔 */
 .asset-sub {
   margin-left: 4px;
+  margin-right: 8px;
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+
+/* 「远程」维度：Bundle 分组展开后的第一行，显示加载根地址（缩进对齐子项行） */
+.asset-base {
+  padding: 2px 8px 2px calc(8px + 14px);
+  color: var(--fg-dim);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ===== 加载溯源视图 ===== */
+
+.trace-pane {
+  flex: 1 1 auto;
+}
+
+/* 查询输入组独占一行（输入框可多行） */
+.trace-query-group {
+  flex: 1 1 100%;
+  align-items: stretch;
+}
+
+.trace-input {
+  flex: 1 1 auto;
+  min-width: 120px;
+  height: 40px;
+  background: #2d2d2d;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 4px 8px;
+  font: inherit;
+  line-height: 1.4;
+  resize: vertical;
+  user-select: text;
+}
+
+.trace-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.trace-input::placeholder {
+  color: var(--fg-dim);
+}
+
+/* 状态栏：钩子装没装、是否在记录、记录量 */
+.trace-status {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  color: var(--fg-dim);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trace-on {
+  color: var(--ok);
+}
+
+.trace-off,
+.trace-warn {
+  color: var(--warn);
+}
+
+#trace-results {
+  user-select: text; /* 调用栈、uuid 要能选中复制 */
+}
+
+/* 每个 token 一段 */
+.trace-token {
+  padding: 8px 10px 2px;
+  color: var(--accent);
+  font-weight: bold;
+  word-break: break-all;
+}
+
+.trace-note {
+  padding: 1px 10px 1px 14px;
+  color: var(--fg-dim);
+  font-style: italic;
+}
+
+/* 同一个资源的记录归为一组 */
+.trace-group {
+  padding: 4px 10px 1px 14px;
+  color: var(--warn);
+  font-weight: bold;
+}
+
+.trace-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 6px;
+  padding: 1px 10px 1px 18px;
+  cursor: pointer;
+}
+
+.trace-row:hover {
+  background: var(--bg-hover);
+}
+
+.trace-row:focus {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.trace-time,
+.trace-tid {
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 状态徽标：解析=绿、预加载=蓝、并入/复用=黄、命中缓存=灰 */
+.trace-state {
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 10px;
+  line-height: 1.6;
+  background: #333;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+
+.trace-state-parsed {
+  background: #1e3a2a;
+  color: var(--ok);
+}
+
+.trace-state-preload {
+  background: #1e2f3a;
+  color: var(--accent);
+}
+
+.trace-state-merged,
+.trace-state-reused {
+  background: #3a3324;
+  color: var(--warn);
+}
+
+.trace-request {
+  color: var(--accent);
+}
+
+.trace-arrow {
+  color: var(--fg-dim);
+}
+
+.trace-chain {
+  color: var(--fg);
+}
+
+/* 依赖链的最后一环 = 查的目标资源 */
+.trace-target {
+  color: #fff;
+  font-weight: bold;
+}
+
+.trace-chain-gap {
+  color: var(--error);
+}
+
+.trace-hint,
+.trace-twisty {
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+
+/* 入口调用栈（点行展开） */
+.trace-stack {
+  margin: 2px 10px 6px 30px;
+  padding: 6px 8px;
+  background: var(--bg-alt);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  white-space: pre-wrap;
+  word-break: break-all;
   color: var(--fg-dim);
   font-size: 11px;
 }

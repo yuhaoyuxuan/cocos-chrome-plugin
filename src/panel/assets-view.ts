@@ -9,7 +9,7 @@ import type {
 } from '../types';
 
 /** 资源分组维度 */
-export type GroupBy = 'type' | 'bundle' | 'dynamicAtlas';
+export type GroupBy = 'type' | 'bundle' | 'dynamicAtlas' | 'remote';
 
 /** 资源组内排序维度：default = 进入缓存的顺序；memory = 按内存降序 */
 export type AssetSortBy = 'default' | 'memory';
@@ -18,7 +18,7 @@ export type AssetSortBy = 'default' | 'memory';
 export interface AssetRenderOptions {
   /** 搜索关键字（匹配名称或类型） */
   filterText: string;
-  /** 分组维度：按类型 / 按 bundle */
+  /** 分组维度：按类型 / 按 bundle / 按远程来源（动态图集维度走独立的 renderDynamicAtlasTree） */
   groupBy: GroupBy;
   /** 组内排序：默认（加载顺序）/ 内存降序 */
   sortBy?: AssetSortBy;
@@ -34,8 +34,9 @@ export interface AssetRenderOptions {
   onReleased: () => void;
 }
 
-/** 支持预览图的资源类型（详情面板顶部显示缩略图） */
-const PREVIEWABLE_TYPES = new Set(['Texture', 'Texture2D', 'TextureCube', 'SpriteFrame']);
+/** 支持预览图的资源类型（详情面板顶部显示缩略图）。
+ *  ImageAsset 是 loadRemote 加载的远程图片在缓存里的形态，图源在 asset.data。 */
+const PREVIEWABLE_TYPES = new Set(['Texture', 'Texture2D', 'TextureCube', 'SpriteFrame', 'ImageAsset']);
 
 /** 判断资源类型是否支持预览图 */
 export function isPreviewable(type: string): boolean {
@@ -46,13 +47,49 @@ export function isPreviewable(type: string): boolean {
 function groupKeyPrefix(groupBy: GroupBy): string {
   if (groupBy === 'bundle') return 'bundle:';
   if (groupBy === 'dynamicAtlas') return 'atlas:';
+  if (groupBy === 'remote') return 'remote:';
   return 'type:';
+}
+
+/** 渲染用分组：type 为分组键（类型名 / bundle 名 / 远程维度为 Bundle 名或 'URL 直载'） */
+interface AssetGroup {
+  type: string;
+  assets: SerializedAsset[];
+  /** 远程 Bundle 的加载根地址（仅「远程」维度的 Bundle 分组有） */
+  base?: string;
+}
+
+/** 「远程」维度里 URL 直载资源（loadRemote）的分组名 */
+const REMOTE_URL_GROUP = 'URL 直载';
+
+/**
+ * 「远程」维度的分组：每个已加载的远程 Bundle 一组（附带加载根地址），
+ * URL 直载（loadRemote）的资源归入最后一组。Bundle 组按数量降序，与类型/bundle 维度一致。
+ */
+function remoteGroups(snap: AssetSnapshot): AssetGroup[] {
+  const groups = new Map<string, AssetGroup>();
+  // 已加载的远程 Bundle 都列出来：即使还没缓存任何资源，也能看出它是远程的及其加载地址
+  for (const b of snap.remoteBundles) {
+    groups.set(b.name, { type: b.name, base: b.base, assets: [] });
+  }
+  const urlGroup: AssetGroup = { type: REMOTE_URL_GROUP, assets: [] };
+  for (const a of snap.assets) {
+    if (a.url) {
+      urlGroup.assets.push(a);
+    } else if (a.remoteBundle) {
+      const g = groups.get(a.remoteBundle);
+      if (g) g.assets.push(a);
+    }
+  }
+  const list = [...groups.values()].sort((x, y) => y.assets.length - x.assets.length);
+  if (urlGroup.assets.length > 0) list.push(urlGroup);
+  return list;
 }
 
 /**
  * 渲染资源分组树到容器。
  * 结构：分组行（可折叠）→ 该分组下的资源行。
- * 分组维度由 opts.groupBy 决定（类型 / bundle）。
+ * 分组维度由 opts.groupBy 决定（类型 / bundle / 远程来源）。
  */
 export function renderAssetsTree(
   container: HTMLElement,
@@ -65,26 +102,36 @@ export function renderAssetsTree(
     return;
   }
 
+  const isRemote = opts.groupBy === 'remote';
+  let groups: AssetGroup[];
+  if (isRemote) groups = remoteGroups(snap);
+  else if (opts.groupBy === 'bundle') groups = sortedBundleGroups(snap);
+  else groups = sortedGroups(snap);
+  if (isRemote && groups.length === 0) {
+    container.appendChild(placeholder('（当前没有远程加载的资源）'));
+    return;
+  }
+
   const filter = opts.filterText.trim().toLowerCase();
   const prefix = groupKeyPrefix(opts.groupBy);
-  const groups =
-    opts.groupBy === 'bundle' ? sortedBundleGroups(snap) : sortedGroups(snap);
   const frag = document.createDocumentFragment();
 
   const sortByMem = opts.sortBy === 'memory';
 
   for (const g of groups) {
-    // 过滤：搜索时，分组键命中或该组内有资源名/类型/bundle 命中才显示
+    // 过滤：搜索时，分组键（远程维度含加载根地址）命中，或该组内有资源名/类型/bundle/地址命中才显示
     let assets = g.assets;
     if (filter) {
-      const keyHit = g.type.toLowerCase().includes(filter);
+      const keyHit =
+        g.type.toLowerCase().includes(filter) || (g.base ?? '').toLowerCase().includes(filter);
       assets = keyHit
         ? g.assets
         : g.assets.filter(
             (a) =>
               a.name.toLowerCase().includes(filter) ||
               a.type.toLowerCase().includes(filter) ||
-              a.bundle.toLowerCase().includes(filter)
+              a.bundle.toLowerCase().includes(filter) ||
+              a.url.toLowerCase().includes(filter)
           );
       if (assets.length === 0) continue;
     }
@@ -98,7 +145,8 @@ export function renderAssetsTree(
 
     const gKey = prefix + g.type;
     const expanded = filter ? true : opts.expandedGroups.has(gKey);
-    const icon = opts.groupBy === 'bundle' ? '📦' : '📁';
+    // 远程维度：远程 Bundle 用 🌐，URL 直载用 🔗；bundle 维度 📦，类型维度 📁
+    const icon = isRemote ? (g.base ? '🌐' : '🔗') : opts.groupBy === 'bundle' ? '📦' : '📁';
 
     // 分组行（数量 + 总内存）
     const groupRow = makeGroupRow(icon, g.type, ordered.length, groupMem, expanded);
@@ -108,6 +156,8 @@ export function renderAssetsTree(
     const childBox = document.createElement('div');
     childBox.className = 'asset-children';
     childBox.hidden = !expanded;
+    // 远程 Bundle：展开后第一行是它的加载根地址
+    if (g.base) childBox.appendChild(makeBaseRow(g.base));
     for (const a of ordered) {
       childBox.appendChild(makeAssetRow(a, opts));
     }
@@ -153,6 +203,15 @@ function makeGroupRow(
   return row;
 }
 
+/** 远程 Bundle 分组展开后的第一行：加载根地址（bundle.base） */
+function makeBaseRow(base: string): HTMLDivElement {
+  const row = document.createElement('div');
+  row.className = 'asset-base';
+  row.textContent = '来自 ' + base;
+  row.title = base;
+  return row;
+}
+
 /** 创建单个资源行（按当前分组维度显示对应的次要信息） */
 function makeAssetRow(a: SerializedAsset, opts: AssetRenderOptions): HTMLDivElement {
   const row = document.createElement('div');
@@ -173,10 +232,10 @@ function makeAssetRow(a: SerializedAsset, opts: AssetRenderOptions): HTMLDivElem
   name.textContent = a.name || '(unnamed)';
   row.appendChild(name);
 
-  // 次要信息：按类型分组时显示 bundle；按 bundle 分组时显示类型
+  // 次要信息：按类型分组时显示 bundle；按 bundle / 远程分组时显示类型
   const sub = document.createElement('span');
   sub.className = 'asset-sub';
-  sub.textContent = opts.groupBy === 'bundle' ? a.type : '@' + a.bundle;
+  sub.textContent = opts.groupBy === 'type' ? '@' + a.bundle : a.type;
   row.appendChild(sub);
 
   const ref = document.createElement('span');
@@ -192,6 +251,9 @@ function makeAssetRow(a: SerializedAsset, opts: AssetRenderOptions): HTMLDivElem
   mem.title = '估算占用内存';
   row.appendChild(mem);
 
+  // URL 直载：列表里只显示文件名，悬停显示完整地址
+  if (a.url) row.title = a.url;
+
   row.addEventListener('click', () => opts.onSelect(a));
   row.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -205,12 +267,17 @@ function makeAssetRow(a: SerializedAsset, opts: AssetRenderOptions): HTMLDivElem
 /**
  * 渲染资源详情（右栏）。
  * @param onReleased 释放成功后的回调（由 panel 重新拉取快照）
+ * @param preview 预览图（可预览类型才有；null 表示尚未加载）
+ * @param remoteBase 资源所属远程 Bundle 的加载根地址（非远程 Bundle 资源传空）
+ * @param onTrace 点「谁加载的」按钮的回调：到「加载溯源」里查这个资源是被谁加载的（不传则不显示按钮）
  */
 export function renderAssetDetails(
   container: HTMLElement,
   asset: SerializedAsset | null,
   onReleased: () => void,
-  preview: AssetPreview | null = null
+  preview: AssetPreview | null = null,
+  remoteBase = '',
+  onTrace?: (uuid: string) => void
 ): void {
   container.replaceChildren();
   if (!asset) {
@@ -232,18 +299,26 @@ export function renderAssetDetails(
     container.appendChild(makePreviewBlock(preview));
   }
 
-  // 属性表
+  // 属性表（URL 直载资源的 uuid 就是它的地址，已有 url 行，不再重复显示 uuid）
   const table = el('table', 'kv-table');
-  table.appendChild(kv('uuid', shortUuid(asset.uuid), asset.uuid));
+  if (!asset.url) table.appendChild(kv('uuid', shortUuid(asset.uuid), asset.uuid));
   table.appendChild(kv('name', asset.name || '(空)'));
   table.appendChild(kv('type', asset.type));
   table.appendChild(kv('bundle', asset.bundle || '(unbundled)'));
+  // 远程资源：标明来源。URL 直载显示完整地址；远程 Bundle 显示其加载根地址
+  if (asset.url) {
+    table.appendChild(kv('source', 'URL 直载'));
+    table.appendChild(kv('url', asset.url));
+  } else if (asset.remoteBundle) {
+    table.appendChild(kv('source', '远程 Bundle'));
+    if (remoteBase) table.appendChild(kv('base', remoteBase));
+  }
   table.appendChild(kv('refCount', String(asset.refCount)));
   table.appendChild(kv('depCount', String(asset.depCount)));
   table.appendChild(kv('memory', asset.memory > 0 ? formatBytes(asset.memory) : '—（不可估算）'));
   container.appendChild(table);
 
-  // 释放按钮
+  // 释放按钮 + 「谁加载的」按钮（跳到加载溯源 Tab）
   const btnWrap = el('div', 'release-wrap');
   const btn = document.createElement('button');
   btn.className = 'btn btn-release';
@@ -262,6 +337,14 @@ export function renderAssetDetails(
     }
   });
   btnWrap.appendChild(btn);
+  if (onTrace) {
+    const traceBtn = document.createElement('button');
+    traceBtn.className = 'btn';
+    traceBtn.textContent = '谁加载的';
+    traceBtn.title = '到「加载溯源」查看这个资源是被哪次请求、经哪条依赖链加载的';
+    traceBtn.addEventListener('click', () => onTrace(asset.uuid));
+    btnWrap.appendChild(traceBtn);
+  }
   container.appendChild(btnWrap);
 }
 

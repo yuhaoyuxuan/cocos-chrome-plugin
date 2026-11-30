@@ -6,21 +6,24 @@
 
 ## 一句话简介
 
-Chrome DevTools 扩展，调试 **Cocos Creator 3.x** 网页游戏。两个 Tab：
-「节点树」（查看并编辑场景节点树）、「资源缓存」（查看/释放 assetManager 缓存的资源）。
+Chrome DevTools 扩展，调试 **Cocos Creator 3.x** 网页游戏。三个 Tab：
+「节点树」（查看并编辑场景节点树）、「资源缓存」（查看/释放 assetManager 缓存的资源）、
+「加载溯源」（查某个资源是被哪次请求、经哪条依赖链加载的）。
 
 - 目标引擎：Cocos Creator **3.x**（用户实际用 3.5.2，引擎源码在 `D:\wzy\client\3.5.2-client\creator-engine`）
 - 技术栈：TypeScript + Vite + Chrome MV3，无第三方 UI 库
 - 构建：`npm run build` → 产物在 `dist/`，到 `chrome://extensions` 加载 `dist/`
 
-## 架构核心（最重要的 5 件事）
+## 架构核心（最重要的 6 件事）
 
 ### 1. 跨世界访问 window.cc：用 inspectedWindow.eval
 Content script 在隔离世界，**无法**访问页面 `window.cc`。本扩展用
 `chrome.devtools.inspectedWindow.eval()`——它天然在被检查页面的**主世界**执行，
-直接访问 `window.cc`，无需 content script / background / 跨世界消息。
+直接访问 `window.cc`，无需 background / 跨世界消息。
 返回值必须可 JSON 序列化，所以注入脚本里把节点树/资源"拍平"成纯对象。
 这是 React/Vue DevTools 的同一套机制。
+唯一的例外是「加载溯源」：它另有一个 `world: "MAIN"` 的 content script（见第 6 条），
+因为 eval 只能在 DevTools 打开之后执行，赶不上页面启动期的加载。
 
 ### 2. 两个数据视图共享同一套基础设施
 - `cocos-inspector.ts`：节点序列化脚本（遍历 `cc.director.getScene()`）+ 字段写回脚本
@@ -47,29 +50,53 @@ const EDITABLE_FIELDS: Record<string, FieldSpec[]> = { Sprite:[...], Label:[...]
   详情面板 `expandedComps` Set）、保留滚动位置、用户正在编辑输入框时跳过本次详情刷新
 - 轮询按**当前激活 Tab** 工作
 
+### 6. 加载溯源：同一份钩子源码、两条注入路径
+钩子源码只有一份：`src/inject/load-trace.js`（真实的 JS 文件，**不是**模板字符串，所以里面的正则不用双写反斜杠）。
+- **面板注入**：`load-trace-inspector.ts` 用 `?raw` 把它读成字符串，经 `inspectedWindow.eval` 执行。
+  切到「加载溯源」Tab 时装上，只能记到之后的加载
+- **content script**：`vite.config.ts` 在它外面套一层判断后输出成 `dist/load-trace.js`，
+  manifest 里声明 `run_at: document_start` + `world: MAIN`，在页面脚本之前执行，能记到启动期的加载
+- **默认不启用**：只有页面地址带 `loadtrace` 标记（如 `…/#loadtrace`）才布防，否则每次打开页面都在后台记录，
+  会干扰性能和内存测量。面板的「从头记录」按钮负责加上标记并刷新
+- **任意时机执行都行**：引擎已就绪就立即装；没就绪就拦住 `window.cc` 的赋值，再拦 `cc.assetManager` 的赋值，
+  在 `new AssetManager()` 那一刻同步装好，一定早于任何加载调用；另有轮询兜底。重复执行没有副作用
+- 钩子原理（三个钩子都挂在引擎公开对象上）：`assetManager.loadAny/preloadAny` 入口记调用栈、往 options 里塞
+  `__loadTraceId__`（引擎会把自定义 options 分发给每个 RequestItem，依赖资源也带着根请求的 id）；
+  `pipeline/fetchPipeline` 的第 2 节记每个 item 的父资源；`parser.parse` 标记哪份真正解析了
+- 面板通过 `window.__loadTrace` 的 `query()/recent()/status()/clear()/on()/off()` 读写，回传的都是纯 JSON；
+  调用栈在一次结果里去重放在 `stacks` 数组，各行只带下标
+
 ## 文件结构与职责
 
 ```
 根目录：
   devtools.html / devtools.ts   DevTools 入口，注册"Cocos"面板
-  panel.html                    面板页（工具条 + Tab 条 + 两视图）
-  vite.config.ts                多 HTML 入口构建，base:'./'
+  panel.html                    面板页（工具条 + Tab 条 + 三视图）
+  vite.config.ts                多 HTML 入口构建，base:'./'；另输出 dist/load-trace.js（content script）
   package.json                  vite + typescript + @types/chrome
+public/
+  manifest.json                 MV3 清单；content_scripts 声明加载溯源的 content script
+                                （matches 决定哪些页面能记到启动期，默认 localhost / 127.0.0.1 / file）
 src/
+  vite-env.d.ts                 vite/client 类型（?raw 导入）
   types.ts                      所有类型：SerializedNode/ComponentInfo/
-                                FieldSpec/AssetSnapshot/AssetPreview/NodeFieldPath 等
+                                FieldSpec/AssetSnapshot/AssetPreview/NodeFieldPath/Load* 等
+  inject/load-trace.js          ★加载溯源钩子源码（纯 JS，一份源码两条注入路径）
   devtools/devtools.ts          chrome.devtools.panels.create 注册面板
   panel/
-    panel.ts                    ★入口：Tab切换/刷新/搜索/选中/编辑写回/轮询/预览缓存/动态图集
-    panel.css                   深色主题 + Tab + 分栏 + Inspector 控件 + 预览图
+    panel.ts                    ★入口：Tab切换/刷新/搜索/选中/编辑写回/轮询/预览缓存/动态图集/加载溯源
+    panel.css                   深色主题 + Tab + 分栏 + Inspector 控件 + 预览图 + 加载溯源
     tree.ts                     节点树渲染（选中/过滤/折叠保持/选中路径展开）
     details.ts                  节点详情：EDITABLE_FIELDS注册表 + 通用renderComponent
                                 + 组件展开状态持久化(expandedComps Set, 轮询刷新保持)
     cocos-inspector.ts          节点序列化脚本 + 字段写回脚本(setNodeField)
-    assets-view.ts              资源视图：分组树(类型/bundle/动态图集)+详情+预览图+释放按钮
-    assets-inspector.ts         资源序列化脚本 + 释放脚本 + 预览图提取脚本
-                                (普通纹理预览 fetchAssetPreview + 动态图集预览 fetchAtlasPreview)
-                                + 动态图集序列化/重置脚本
+    assets-view.ts              资源视图：分组树(类型/bundle/远程/动态图集)+详情+预览图+释放按钮+「谁加载的」
+    assets-inspector.ts         资源序列化脚本(含远程资源识别) + 释放脚本 + 预览图提取脚本
+                                (Texture/SpriteFrame/ImageAsset 预览 fetchAssetPreview
+                                + 动态图集预览 fetchAtlasPreview) + 动态图集序列化/重置脚本
+    load-trace-inspector.ts     加载溯源的 eval 封装：安装钩子 / query / recent / 状态 / 暂停恢复 / 清空 /
+                                带标记刷新 / 判断页面在不在 content script 匹配范围
+    load-trace-view.ts          加载溯源视图：状态栏 + 按 token / 资源分组的记录行 + 可展开的调用栈
 ```
 
 ## 关键技术陷阱（踩过的坑，别再踩）
@@ -125,6 +152,19 @@ src/
     因为取图原理不同。**回读失败兜底**：`copyTextureToBuffers` 在个别 WebGL 环境/纹理格式会抛错，
     try/catch 返回 `dataUrl:null` 由前端显示「GPU 回读失败」。缓存 key 用图集 index（非 uuid），
     手动刷新/reset 清空。
+12. **远程加载的资源怎么存**（3.5.2 源码在 `cocos/core/asset-manager/`——注意是 core 下，不是 asset 下）：
+    分两种形态。① **远程 Bundle**：构建时勾选"配置为远程包"的名字记在
+    `assetManager.downloader.remoteBundles`，实际地址 = `remoteServerAddress + 'remote/' + 名字`；
+    或者 `loadBundle` 直接传了完整地址。`bundle.base`（= `config.base`）是它的加载根目录，取值为
+    绝对地址 / `remote/<名字>/` /（本地的）`assets/<名字>/`。判定"远程"三条任一满足：名字在
+    `remoteBundles` 里、`base` 是绝对地址、`base` 以 `remote/` 开头。Bundle 里的资源照常按真实 uuid
+    缓存，和本地资源没区别。② **URL 直载**：`assetManager.loadRemote(url)` 的资源以 **URL 本身做缓存
+    key 和 `_uuid`**（`factory.create` 里 `result._uuid = id`），不属于任何 Bundle（Bundle 维度里落到
+    `(unbundled)`）。图片进缓存的是 **`ImageAsset`**（不是 Texture/SpriteFrame），图源在 `asset.data`；
+    内存按 宽×高×4 估算，压缩格式（`isCompressed`）交给 `FormatSize`。注意 `(unbundled)` ≠ 远程
+    （用户脚本手动 `assets.add` 的也在里面），所以 URL 直载的判定是"不属于任何 Bundle + 不是标准 uuid
+    + 形如地址"。这类资源没有可读名，显示名取 URL 的文件名（去掉 query/hash）；过长的地址
+    （data: 内联图的 base64）必须截短，否则快照体积膨胀。
 
 ### ⚠️ Chrome 扩展 / TypeScript 细节
 1. **vite base 必须 `./`**：否则 chrome-extension:// 协议下资源路径错误。
@@ -142,6 +182,46 @@ src/
    持久化展开状态，初始 `body.hidden` 读自该集合，点击头部时同步 add/delete。**切换到不同节点时
    要 `expandedComps.clear()`**（用 `lastRenderedUuid` 守卫），否则上一节点展开的组件会串到新节点
    （节点 A 的 Sprite 展开了，选节点 B 的 Sprite 不该被自动展开）。与节点树的 `expanded` Set 同理。
+6. **注入脚本是 TS 模板字符串，正则里的反斜杠要特别小心**：单写 `\.`、`\/`、`\d` 会被模板字符串
+   当成转义序列吃掉（`\.` 变成 `.`），正则含义悄悄改变且**不报错**。两种正确写法：双反斜杠
+   （`cocos-inspector.ts` 里的 `/^comp\\.(.+?)\\.enabled$/`），或者干脆不用反斜杠
+   （`assets-inspector.ts` 远程判定里的 `[.]`、`indexOf('/')`、`indexOf('://')`）。
+7. **左侧栏宽度目前由内容撑开**（分隔条拖拽不生效的原因，见"已知限制"）：改左栏里的内容
+   （如加宽分组切换条）会直接改变左栏宽度，验证布局时别以为左栏是固定 45%。
+8. **`chrome.devtools.inspectedWindow` 没有 `onReload` / `onNavigated`**（@types 里也没有）。要知道被检查页面
+   刷新或跳转了，用 `chrome.devtools.network.onNavigated`。
+9. **只改 hash 的 `location.replace` / `location.href = '…#x'` 是同文档跳转，不会刷新页面**。「从头记录」要先
+   `history.replaceState` 把标记写进地址栏，再 `location.reload()`。
+10. **用 `?raw` 把真实 JS 文件当注入脚本**：`src/inject/load-trace.js` 走这条路，正则按平常写法即可，
+    不受第 6 条转义问题的影响；同一份文件再由 vite 插件输出成 content script。需要 `src/vite-env.d.ts`。
+11. **content script 外壳是 `vite.config.ts` 里拼出来的字符串，里面不能有反斜杠**：地址标记的正则写成
+    `/(?:^|[?#&])loadtrace(?:[&#=]|$)/` 这种不含反斜杠的形式。
+12. **点完会整体重绘的行，别用 Playwright 定位器去点**（自动化验证时）：行被 `replaceChildren` 换掉后，定位器的
+    点击后置检查会超时，但点击其实已经生效。改用坐标点击（`tab.cua.click`）或在页面里派发事件。
+    另外 `locator.fill('')` 是空操作，清空输入框要全选后删除。
+
+### ⚠️ 加载溯源钩子的引擎依据（3.5.2 源码 + 真实引擎包核实过）
+1. **引擎包里 `_global.cc = legacyCC` 在前**（`cocos/core/global-exports.ts`，预览用的 bundled/index.js 第 6465 行），
+   **`legacyCC.assetManager = new AssetManager()` 在后**（`core/asset-manager/asset-manager.ts`，第 87379 行）。
+   所以在 document_start 拦住 `window.cc` 的赋值、再拦 `assetManager` 的赋值，就能在引擎模块求值期间同步装好钩子。
+2. **所有加载 API 汇入 `assetManager.loadAny / preloadAny`**：bundle.load / loadDir / loadScene / preload*、
+   loadRemote、loadBundle、director.loadScene 最后都调它们。`preloadAny` 走 fetchPipeline，只下载不解析。
+3. **自定义 options 会一路分发给每个 `RequestItem.options`**（preprocess → url-transformer 的 `js.addon` →
+   loadDepends 复用 task.options），`parser.parse` 的第 4 参就是它。钩子靠它把根请求 id 带到依赖资源上。
+4. **依赖子任务进第 2 节管道时，父资源已经登记在 `task.options.__exclude__`**（load 管线里值是
+   `{content, finish, callbacks}`，fetch 管线里是 `true`），`dependUtil.getDeps(父)` 含子 uuid——靠这两点反查父资源。
+   `task.progress` 只有根任务进第 2 节时为空，可用来区分根请求和依赖。
+5. **同一次请求里，一个依赖会被多个父资源各带出一份**（每个 `loadDepends` 用全新的 exclude），引擎让后到的并入
+   先到的。所以记父资源必须"先到为准"，解析状态也要挂在先到的那份 item 上，否则依赖链会挂到后一个父资源上。
+6. **找父资源时要保留 `@f9941` / `@6c48a` 子资源后缀做精确比较**：引用了某张图的 SpriteFrame ≠ 引用了这张图本体，
+   否则原生文件（`@native`）会错挂到同一张图的 SpriteFrame 下。
+7. **编辑器预览里同一个资源有两种 uuid 写法**：`processOptions` 在 EDITOR 下直接返回，按路径加载的 item 用配置里的
+   22 位压缩写法，作为依赖加载的被 `decodeUuid` 成完整写法（原生文件的 uuid 也会被 decode）。引擎因此会把同一个
+   资源按两种写法各解析一次（引擎行为，不是钩子的问题）。钩子里比较 uuid 一律先去掉 `@native/@import`、还原 22 位、
+   转小写；报告按显示名归组。构建产物里全是完整写法，没有这个现象。
+8. **`loadRemote` 命中缓存时引擎直接返回，不经过 `loadAny`**，钩子看不到（那也不是一次真正的加载）。
+9. **`loadAny` 的参数重载**：调用方没传 options 时，补一个对象、后面的参数整体后移一位；但实参 ≥ 4 个且第 2 个是
+   null 时必须原位替换（那是 progress / complete 的位置，不能后移）。
 
 ## 已实现能力清单（当前状态）
 
@@ -161,25 +241,47 @@ src/
 - 资源引用字段(spriteFrame/font)只读
 
 ### 资源缓存 Tab
-- 遍历 cc.assetManager.assets，按类型/Bundle/**动态图集**三种分组维度切换
-- 资源名用 uuid 反查 bundle config path（不显示 unnamed）
+- 遍历 cc.assetManager.assets，按类型/Bundle/**动态图集**/**远程**四种分组维度切换
+- 资源名用 uuid 反查 bundle config path（不显示 unnamed）；URL 直载的资源显示地址里的文件名
 - 引用计数(refCount)、依赖数、bundle 归属
 - **估算占用内存（memory）**：按 constructor.name 分发——Texture=FormatSize(format,w,h)（format 取
-  公开 `getPixelFormat()`）、RenderTexture=宽×高×4、AudioBuffer=length×声道×4、AudioClip 汇总 _buffers；其余返回 0
+  公开 `getPixelFormat()`）、RenderTexture=宽×高×4、ImageAsset=宽×高×4（压缩格式走 FormatSize）、
+  AudioBuffer=length×声道×4、AudioClip 汇总 _buffers；其余返回 0
 - **按内存排序**：工具条「排序」段控件切「默认（加载顺序）/ 内存（组内降序）」
 - **分组行汇总**：数量后追加该组总内存（如 `· 8.3 MB`）
-- **纹理预览（懒加载）**：选中 Texture/Texture2D/TextureCube/SpriteFrame 时详情顶部显示缩略图
-  （棋盘格背景看清 alpha）；SpriteFrame 按 `_rect` 裁剪只显示帧区域；压缩纹理显示「无法提取预览」
+- **纹理预览（懒加载）**：选中 Texture/Texture2D/TextureCube/SpriteFrame/ImageAsset 时详情顶部显示缩略图
+  （棋盘格背景看清 alpha）；SpriteFrame 按 `_rect` 裁剪只显示帧区域；ImageAsset 取 `asset.data`；
+  压缩纹理显示「无法提取预览」
 - **动态图集维度**：遍历 `cc.internal.dynamicAtlasManager._atlases`，两级树 atlas→frames（_innerSpriteFrames），
   按内存降序；未启用显示占位；切到该维度懒拉取；整包 reset 释放（引擎无法单个释放）
 - **动态图集预览（GPU 回读）**：选中图集时详情顶部显示合并大纹理预览；走 `getGFXTexture()` →
   `device.copyTextureToBuffers` 回读 RGBA8 → ImageData → canvas；独立于普通纹理预览（HTML 源）；
   回读失败显示提示；面板级 `Map<index>` 缓存，手动刷新清空
+- **远程维度**（和类型/Bundle 共用 `AssetSnapshot`，不额外 eval）：只列远程加载的资源——
+  🌐 远程 Bundle 每个一组（已加载的都列出，哪怕还没缓存资源），展开后首行是加载根地址
+  `bundle.base`；🔗 URL 直载（loadRemote）归入最后一组。详情里 `source` 行标明来源，
+  URL 直载显示完整地址，远程 Bundle 显示加载根地址。没有远程资源时显示占位
 - 资源详情面板（含 memory 行 + 预览图）+ 释放资源按钮(releaseAsset)
 - 搜索/轮询/分栏与节点树一致
 
+### 加载溯源 Tab
+查"某个资源是被哪次请求、经哪条依赖链加载的"（排查"这张图为什么在内存里""这个预制是谁加载的"）
+- 查询框输入资源路径 / 目录 / uuid（完整、22 位压缩、带 `@f9941` 后缀都认）/ URL，多个用空格或换行分隔；
+  一张图的 SpriteFrame / Texture2D / ImageAsset / 图片文件算一族，给任意一个都能查到
+- 留空回车 = 最近 50 次请求（新的在前）
+- 每条记录：时间 · 根请求序号 · 状态徽标 · 请求写法（`load(hall:prefab/X)` / `loadDir(…)` / `preloadDir(…)` /
+  `loadScene(…)` / `loadRemote(…)`）→ 依赖链 → 目标资源；点行展开入口调用栈（可选中复制）
+- 状态五种：解析 / 并入在途的加载 / 复用已解析结果 / 命中缓存(未解析) / 预加载(只下载)
+- 路径不存在、加载失败的请求走不到管线，但会在「请求参数里含有它的请求」里列出来，能看到是谁发的
+- 状态栏：是否在记录、起始时间、根请求 / 资源条数、最早被淘汰的条数；以及"从页面脚本执行前就开始记录"
+  还是"从面板打开时开始记录"
+- **暂停 / 恢复**、**清空**（清空后起始时间重置）、**从头记录**（地址加 `#loadtrace` 后刷新，见架构第 6 条）
+- 资源缓存 Tab 的资源详情里多了「谁加载的」按钮：带着 uuid 跳到本 Tab 并清掉顶部搜索词
+- 顶部搜索框在本 Tab 过滤加载记录（请求写法 / 依赖链 / 状态）；展开状态、滚动位置在轮询和重新查询时保持
+- 页面刷新或跳转后自动重新连接（新页面的引擎要过几秒才就绪，隔 1 / 3 / 6 / 10 秒各试一次）
+
 ### 通用
-- 左右分栏可拖拽（各视图独立记忆宽度）
+- 左右分栏可拖拽（各视图独立记忆宽度；加载溯源是单栏，没有分隔条）
 - 搜索（按 Tab 分别过滤）
 - 手动刷新 + 智能轮询（按当前 Tab 刷新）
 - 快捷键：R刷新 / /搜索 / Enter提交 / ←→折叠
@@ -213,12 +315,24 @@ src/
 - **（修bug）** 轮询刷新时详情面板组件展开状态丢失：组件展开状态只存在 DOM 的 `body.hidden` 上，
   轮询重建 DOM 后全部折叠。改用模块级 `expandedComps: Set<string>` 持久化（key=组件名），
   切换节点时清空避免串台；与节点树 `expanded` Set 同理
+- **（新功能）** 远程加载的资源：「远程」分组维度（远程 Bundle 按组 + URL 直载一组，带加载根地址）；
+  URL 直载资源名改显示文件名（原来全是 `https://…`），ImageAsset 补上预览图和内存估算
+- **（小修）** 资源行名字过长时类型与引用计数粘在一起（`.asset-sub` 补右间距）；分组切换条在窄窗口下
+  被压成竖排文字（改为「标签 + 按钮」整组折行；加了「远程」按钮后更容易出现）
+- **（新功能）** 加载溯源 Tab：查某个资源是被哪次请求、经哪条依赖链加载的。钩子源码一份
+  （`src/inject/load-trace.js`）、两条注入路径（面板 eval；`world: MAIN` 的 content script 记启动期，地址带
+  `#loadtrace` 才启用）。资源缓存详情加「谁加载的」按钮。这是扩展里唯一用 content script 的地方
 
 ## 已知限制 / 后续可做
 
 - 不支持 Cocos 2.x（代码保留 `_children`/`_components` 回退而已）
+- **左右分栏的分隔条拖了不生效**（原有 bug，尚未修，因为修了会改变布局行为，需先确认）：
+  `panel.css` 的 `.tree-pane { flex: 0 0 var(--split) }`，而 `panel.ts` 的 `applySplit` 写入的 `--split` 是
+  无单位数字（如 `45`）；`flex-basis: 45` 非法，整条声明失效（计算值回落为 `0 1 auto`），左栏宽度实际
+  由内容撑开。修法是改成 `flex: 0 0 calc(var(--split) * 1%)`（实测 `--split=80` 时左栏为 80% 宽），
+  但两个视图的左栏都会从"按内容"变成"固定百分比"。
 - 资源引用字段(spriteFrame/font)不可编辑（只读）
-- **资源内存估算是近似值**：仅 Texture/RenderTexture/AudioBuffer/AudioClip 精确估算；
+- **资源内存估算是近似值**：仅 Texture/RenderTexture/ImageAsset/AudioBuffer/AudioClip 精确估算；
   压缩纹理（ASTC/ETC2/PVRTC/DXT）用引擎 `FormatSize` 按块正确计费；Material/JSON/Font/Mesh 等返回 0（显示 `—`）；
   不含 GPU 端 mipmap 链额外占用（mipmap 总量约原图 1.33 倍）。
 - **纹理预览仅覆盖 HTML 图源**：能从 `getHtmlElementObj()`/`image.data`/`mipmaps[0].data` 拿到
@@ -227,6 +341,12 @@ src/
 - 未做资源快照导出（CSV/对比两次）
 - 未做 bundle 层级整包释放
 - 未做组件属性的"撤销/重做"
+- **加载溯源的启动期记录只对 manifest `content_scripts.matches` 里的页面生效**（默认 localhost / 127.0.0.1 / file，
+  且地址要带 `#loadtrace`）。别的域名刷新后要等面板来装钩子，状态栏会提示；要支持就把域名加进 matches。
+  状态栏的"在不在匹配范围"是面板按 `chrome.runtime.getManifest()` 里的 matches 自己算的，只支持简单写法
+- **加载溯源记录常驻在页面里**（根请求最多保留 5000 条，调用栈按调用点去重）：做内存测量时别开着它。
+  点「清空」释放记录；`#loadtrace` 标记留在地址栏里，下次刷新还会记
+- **`loadRemote` 命中缓存时引擎不经过 `loadAny`**，钩子看不到这类"加载"（见引擎依据第 8 条）
 - 开发时无热重载（改代码后到 chrome://extensions 手动刷新扩展）
 
 ## 开发与验证
@@ -239,7 +359,10 @@ npm run dev        # vite build --watch，文件改动自动重建
 ```
 
 验证清单：构建后到 `chrome://extensions` 刷新扩展 → 重开 DevTools → 打开 Cocos 游戏页 →
-切到"Cocos"面板。两个 Tab：节点树 / 资源缓存。
+切到"Cocos"面板。三个 Tab：节点树 / 资源缓存 / 加载溯源。
+加载溯源要记启动期的加载：页面地址后加 `#loadtrace` 刷新（或点面板的「从头记录」），再打开面板的 Tab。
+
+**改了 manifest（比如 content_scripts）之后**，`chrome://extensions` 上要先同意新增的权限提示，再刷新扩展。
 
 ## 给未来接手者的提醒
 
@@ -249,5 +372,18 @@ npm run dev        # vite build --watch，文件改动自动重建
    写回脚本已通用化（按 `<类名小写>.<字段>` 自动分发），无需改写回。
 3. 改 UI 布局注意 CSS 特异性：`.layout` 的 `display:flex` 会覆盖 `.view`，
    视图切换要用 `.view.layout` 组合选择器。
-4. 用户引擎版本 3.5.2，引擎源码在 `D:\wzy\client\3.5.2-client\creator-engine`，
-   遇到不确定的 API 去那里查。
+4. 用户引擎版本 3.5.2，引擎源码在 `D:\wzy\client\3.5.2-client\creator-engine\engine`，
+   `cocos/` 在这一层；asset-manager 在 `cocos/core/asset-manager/`（不是 `cocos/asset/`），
+   2D 文本/动态图集在 `cocos/2d/`。遇到不确定的 API 去那里查，别凭印象写。
+5. 手边没有运行中的游戏时也能验证：注入脚本是纯字符串，可以用模拟的 `window.cc`（结构对照引擎
+   源码）在 Node 的 `vm` 里直接跑真实的 `fetchAssets()`/`fetchAssetPreview()` 断言输出；UI 可以用
+   临时页加载**真实的** `panel.ts` + `panel.css`，页内预先放好模拟 `window.cc` 和
+   `chrome.devtools.inspectedWindow.eval` 桩，再用浏览器自动化驱动（派发真实 click/input 事件）、
+   读 DOM 和计算样式、截图。临时文件验证完要删掉。
+6. **加载溯源钩子**（`src/inject/load-trace.js`）是真实 JS 文件，可以整个读进 Node 的 `vm` 里跑：
+   用一个照 `asset-manager` 流程写的引擎替身（`loadAny` 的各重载、preprocess 的 options 分发、
+   `__exclude__`、`loadDepends` 递归、`parser.parse` 的参数都要照源码来），在三种 uuid 写法下断言
+   `query()` 返回的数据；"引擎还没出现时执行钩子"用先赋 `window.cc` 空壳、再赋 `cc.assetManager` 来模拟。
+   面板 UI 用临时页加载真实构建产物时，**临时页必须和产物放在同一目录**（产物里的脚本 / 样式是相对 `dist/` 引用的）。
+   要在真实引擎上验证又不想启动游戏：单独一个页面，按预览页的顺序加载器 / import map / 引擎包
+   （不加载 settings.js 和 preview-app），只调 `cc.assetManager.init({})` 后发起加载。
