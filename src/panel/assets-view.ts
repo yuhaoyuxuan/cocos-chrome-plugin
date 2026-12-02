@@ -301,7 +301,7 @@ export function renderAssetDetails(
 
   // 属性表（URL 直载资源的 uuid 就是它的地址，已有 url 行，不再重复显示 uuid）
   const table = el('table', 'kv-table');
-  if (!asset.url) table.appendChild(kv('uuid', shortUuid(asset.uuid), asset.uuid));
+  if (!asset.url) table.appendChild(kv('uuid', asset.uuid || '(空)'));
   table.appendChild(kv('name', asset.name || '(空)'));
   table.appendChild(kv('type', asset.type));
   table.appendChild(kv('bundle', asset.bundle || '(unbundled)'));
@@ -564,7 +564,7 @@ export function renderDynamicAtlasDetails(
       'x:' + frame.rect.x + ' y:' + frame.rect.y +
       ' w:' + frame.rect.width + ' h:' + frame.rect.height
     ));
-    if (frame.uuid) frameTable.appendChild(kv('uuid', shortUuid(frame.uuid), frame.uuid));
+    if (frame.uuid) frameTable.appendChild(kv('uuid', frame.uuid));
     container.appendChild(frameTable);
   }
 
@@ -591,20 +591,14 @@ export function renderDynamicAtlasDetails(
 }
 
 // ===== 小工具 =====
-function kv(key: string, value: string, title?: string): HTMLElement {
+function kv(key: string, value: string): HTMLElement {
   const tr = document.createElement('tr');
   tr.className = 'kv-row';
   const th = el('th', 'kv-label', key);
   const td = el('td', 'kv-value mono', value);
-  if (title) td.title = title;
   tr.appendChild(th);
   tr.appendChild(td);
   return tr;
-}
-
-function shortUuid(uuid: string): string {
-  if (!uuid) return '(空)';
-  return uuid.length > 13 ? uuid.slice(0, 8) + '…' + uuid.slice(-4) : uuid;
 }
 
 function el(tag: string, className: string, text?: string): HTMLElement {

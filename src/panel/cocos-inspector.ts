@@ -1,4 +1,11 @@
-import type { InspectorResult, NodeFieldPath, SerializedNode, SetFieldResult } from '../types';
+import type {
+  InspectorResult,
+  NodeFieldPath,
+  SerializedNode,
+  SetFieldResult,
+  StoreGlobalResult,
+  StoreTarget,
+} from '../types';
 
 /**
  * 要注入到页面主世界执行的序列化脚本（字符串形式）。
@@ -75,7 +82,7 @@ const SERIALIZE_SCRIPT = `
     return '[' + (ctor || t) + ']';
   }
 
-  function serComp(c) {
+  function serComp(c, index) {
     var cls = (c && c.constructor && c.constructor.name) || (c && c.__classname__) || 'Component';
     var dot = cls.lastIndexOf('.');
     if (dot >= 0) cls = cls.slice(dot + 1);
@@ -88,7 +95,8 @@ const SERIALIZE_SCRIPT = `
         catch (e) { props[k] = '<err>'; }
       }
     }
-    return { name: cls, enabled: c ? c.enabled !== false : true, props: props };
+    // index 记住它在 components 数组里的位置：面板的「存储为全局变量」靠它精确定位组件
+    return { name: cls, enabled: c ? c.enabled !== false : true, props: props, index: index };
   }
 
   function getUITransform(n) {
@@ -111,8 +119,8 @@ const SERIALIZE_SCRIPT = `
     var comps = [];
     try {
       var rawComps = n.components || n._components || [];
-      for (var i = 0; i < rawComps.length; i++) {
-        try { comps.push(serComp(rawComps[i])); } catch (e) {}
+        for (var i = 0; i < rawComps.length; i++) {
+        try { comps.push(serComp(rawComps[i], i)); } catch (e) {}
       }
     } catch (e) {}
 
@@ -290,6 +298,62 @@ function buildSetFieldScript(uuid: string, path: string, value: unknown): string
 }
 
 /**
+ * 把节点 / 组件存成页面全局变量的脚本模板：按 uuid 找到节点（带 comp 时再按下标取它上面的组件），
+ * 挂到 window.temp1 / temp2 …。命名规则和 DevTools 的「Store as global variable」一致：从 1 起取最小的、
+ * window 上还没占用的序号，所以和 Console 里自己存的 tempN 不会互相覆盖。存完在页面的 Console 里打一行提示。
+ * 用占位符 __PAYLOAD__ 由 TS 侧替换（JSON 注入，避免字符串拼接转义）。
+ */
+const STORE_GLOBAL_SCRIPT = `
+(function () {
+  var PAYLOAD = __PAYLOAD__;
+  var cc = window.cc;
+  if (!cc || !cc.director) return { ok: false, reason: 'NO_CC' };
+
+  function findNode(n, uid, depth) {
+    if (!n || depth > 500) return null;
+    if (n.uuid === uid) return n;
+    var kids = (n.children || n._children) || [];
+    for (var i = 0; i < kids.length; i++) {
+      var hit = findNode(kids[i], uid, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  var scene = cc.director.getScene();
+  var node = scene ? findNode(scene, PAYLOAD.uuid, 0) : null;
+  if (!node) return { ok: false, reason: 'NOT_FOUND' };
+
+  // 存组件：按 components 数组的下标取（节点上同名的多个组件也不会取错）。面板里的下标是上次刷新时的，
+  // 之后增删过组件的话下标会指到别的组件上，所以再核对一遍类名（取法与序列化脚本的 serComp 相同）。
+  var target = node;
+  var want = PAYLOAD.comp;
+  if (want) {
+    var comps = (node.components || node._components) || [];
+    var comp = comps[want.index];
+    var cls = (comp && comp.constructor && comp.constructor.name) || (comp && comp.__classname__) || 'Component';
+    var dot = cls.lastIndexOf('.');
+    if (dot >= 0) cls = cls.slice(dot + 1);
+    if (!comp || cls !== want.cls) return { ok: false, reason: 'NOT_FOUND' };
+    target = comp;
+  }
+
+  var i = 1;
+  while (('temp' + i) in window) i++;
+  var name = 'temp' + i;
+  window[name] = target;
+  console.log('[Cocos DevTools] 已存为全局变量 ' + name + (want ? '（' + want.cls + ' 组件）' : ''));
+  return { ok: true, name: name };
+})();
+`;
+
+/** 构造存为全局变量脚本（JSON 注入目标）。
+ *  替换值用函数给：payload 里若出现 $& / $$ 之类会被 String.replace 当成特殊模式改写 */
+function buildStoreGlobalScript(target: StoreTarget): string {
+  return STORE_GLOBAL_SCRIPT.replace('__PAYLOAD__', () => JSON.stringify(target));
+}
+
+/**
  * 在 inspected 页面主世界执行序列化脚本，拿回节点树（含 transform/组件）。
  * @returns 成功返回 SerializedNode；失败抛 Error（带友好信息）。
  */
@@ -335,6 +399,26 @@ export function setNodeField(uuid: string, path: NodeFieldPath, value: unknown):
           return;
         }
         resolve((result as SetFieldResult) ?? { ok: false, reason: 'BAD_PATH' });
+      }
+    );
+  });
+}
+
+/**
+ * 把节点（或它上面的某个组件）存成页面全局变量（window.temp1 / temp2 …），
+ * 之后可以在 Console 里直接用这个变量名。
+ * @returns StoreGlobalResult，ok=false 时 reason 说明原因
+ */
+export function storeAsGlobal(target: StoreTarget): Promise<StoreGlobalResult> {
+  return new Promise((resolve) => {
+    chrome.devtools.inspectedWindow.eval(
+      buildStoreGlobalScript(target),
+      (result: unknown, isException: chrome.devtools.inspectedWindow.EvaluationExceptionInfo | undefined) => {
+        if (isException) {
+          resolve({ ok: false, reason: 'EVAL_FAILED' });
+          return;
+        }
+        resolve((result as StoreGlobalResult) ?? { ok: false, reason: 'EVAL_FAILED' });
       }
     );
   });

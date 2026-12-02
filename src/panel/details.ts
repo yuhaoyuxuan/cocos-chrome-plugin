@@ -1,4 +1,12 @@
-import type { ComponentInfo, FieldSpec, NodeFieldPath, SerializedNode, Vec3Like } from '../types';
+import type {
+  ComponentInfo,
+  FieldSpec,
+  NodeFieldPath,
+  SerializedNode,
+  StoreGlobalResult,
+  StoreTarget,
+  Vec3Like,
+} from '../types';
 
 /**
  * 用户提交一次编辑时的回调。
@@ -6,9 +14,22 @@ import type { ComponentInfo, FieldSpec, NodeFieldPath, SerializedNode, Vec3Like 
  */
 export type CommitHandler = (uuid: string, path: NodeFieldPath, value: unknown) => Promise<boolean>;
 
+/**
+ * 用户点「存储为全局变量」时的回调（节点和各组件头部都有这个按钮）。
+ * 由 panel.ts 提供，负责 eval 存成 window.tempN + 记下变量名 + 重渲染详情。
+ */
+export type StoreGlobalHandler = (target: StoreTarget) => Promise<StoreGlobalResult>;
+
+/** 「存储为全局变量」记录的 key：节点用它的 uuid，组件再加上下标和类名（节点和各组件各有各的变量名） */
+export function storeKey(target: StoreTarget): string {
+  const c = target.comp;
+  return c ? `${target.uuid}#${c.index}:${c.cls}` : target.uuid;
+}
+
 interface RenderCtx {
   uuid: string;
   commit: CommitHandler;
+  storeGlobal: StoreGlobalHandler;
 }
 
 let currentCtx: RenderCtx | null = null;
@@ -76,8 +97,16 @@ function editableKeys(name: string): Set<string> {
 
 /**
  * 渲染节点详情到右栏容器（可编辑 Inspector）。
+ * @param storeGlobal 点「存储为全局变量」的回调
+ * @param stored 各目标已经存成的全局变量名（temp1 / temp2 …），key 见 storeKey；显示在对应按钮旁
  */
-export function renderDetails(container: HTMLElement, node: SerializedNode | null, commit: CommitHandler): void {
+export function renderDetails(
+  container: HTMLElement,
+  node: SerializedNode | null,
+  commit: CommitHandler,
+  storeGlobal: StoreGlobalHandler,
+  stored: ReadonlyMap<string, readonly string[]> = new Map()
+): void {
   container.replaceChildren();
   if (!node) {
     currentCtx = null;
@@ -91,9 +120,9 @@ export function renderDetails(container: HTMLElement, node: SerializedNode | nul
     expandedComps.clear();
     lastRenderedUuid = node.uuid;
   }
-  currentCtx = { uuid: node.uuid, commit };
+  currentCtx = { uuid: node.uuid, commit, storeGlobal };
 
-  container.appendChild(renderHeader(node));
+  container.appendChild(renderHeader(node, stored.get(node.uuid) ?? []));
   container.appendChild(renderTransform(node));
   if (node.uiTransform) container.appendChild(renderUITransform(node));
 
@@ -101,12 +130,15 @@ export function renderDetails(container: HTMLElement, node: SerializedNode | nul
   const others = node.components.filter((c) => c.name !== 'UITransform');
   if (others.length > 0) {
     container.appendChild(el('h2', 'section-title', '组件 (' + others.length + ')'));
-    for (const c of others) container.appendChild(renderComponent(c));
+    for (const c of others) {
+      const names = stored.get(storeKey({ uuid: node.uuid, comp: { index: c.index, cls: c.name } })) ?? [];
+      container.appendChild(renderComponent(c, node.uuid, names));
+    }
   }
 }
 
-// ===== 头部：active + name =====
-function renderHeader(node: SerializedNode): HTMLElement {
+// ===== 头部：active + name + 存为全局变量 =====
+function renderHeader(node: SerializedNode, stored: readonly string[]): HTMLElement {
   const head = el('div', 'detail-header');
   const row = el('div', 'dh-name-row');
 
@@ -136,7 +168,36 @@ function renderHeader(node: SerializedNode): HTMLElement {
   uuidVal.title = node.uuid;
   uuidRow.appendChild(uuidVal);
   head.appendChild(uuidRow);
+
+  // 存为全局变量：一键把节点挂到页面的 window.tempN，之后可以在 Console 里直接用
+  const actions = el('div', 'dh-actions');
+  actions.appendChild(storeActions({ uuid: node.uuid }, stored, '节点'));
+  head.appendChild(actions);
   return head;
+}
+
+/**
+ * 「存储为全局变量」按钮 + 已经存成的变量名（节点头部和每个组件头部各一个）。
+ * @param what 提示语里对目标的称呼，如「节点」「Sprite 组件」
+ */
+function storeActions(target: StoreTarget, stored: readonly string[], what: string): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const btn = document.createElement('button');
+  btn.className = 'btn';
+  btn.textContent = '存储为全局变量';
+  btn.title =
+    '把这个 ' + what + '存成页面的全局变量（temp1 / temp2 …，和 DevTools 的 Store as global variable 同一套命名），之后可在 Console 里直接使用';
+  btn.addEventListener('click', async (e) => {
+    // 组件头部的点击会展开/折叠组件，按钮自己的点击不能冒泡上去
+    e.stopPropagation();
+    if (!currentCtx) return;
+    btn.disabled = true;
+    await currentCtx.storeGlobal(target);
+    btn.disabled = false;
+  });
+  frag.appendChild(btn);
+  for (const name of stored) frag.appendChild(el('span', 'stored-var', name));
+  return frag;
 }
 
 // ===== Transform 区：position / rotation / scale / layer =====
@@ -170,8 +231,8 @@ function renderUITransform(node: SerializedNode): HTMLElement {
   return section;
 }
 
-// ===== 通用组件渲染：enable 复选框 + 可编辑字段 + 只读属性 =====
-function renderComponent(c: ComponentInfo): HTMLElement {
+// ===== 通用组件渲染：enable 复选框 + 存为全局变量 + 可编辑字段 + 只读属性 =====
+function renderComponent(c: ComponentInfo, nodeUuid: string, stored: readonly string[]): HTMLElement {
   const wrap = el('div', 'comp' + (c.enabled ? '' : ' comp-disabled'));
   const head = el('div', 'comp-head');
 
@@ -190,6 +251,10 @@ function renderComponent(c: ComponentInfo): HTMLElement {
   twisty.setAttribute('aria-hidden', 'true');
   head.appendChild(twisty);
   head.appendChild(el('span', 'comp-name', c.name));
+  // 右侧：把这个组件实例存为全局变量（按钮自己的点击不冒泡，不会触发头部的展开/折叠）
+  const store = el('span', 'comp-store');
+  store.appendChild(storeActions({ uuid: nodeUuid, comp: { index: c.index, cls: c.name } }, stored, c.name + ' 组件'));
+  head.appendChild(store);
   wrap.appendChild(head);
 
   // 展开区：初始状态读自 expandedComps，使轮询重建后能保持用户上次展开的组件

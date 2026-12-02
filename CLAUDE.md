@@ -27,6 +27,7 @@ Content script 在隔离世界，**无法**访问页面 `window.cc`。本扩展�
 
 ### 2. 两个数据视图共享同一套基础设施
 - `cocos-inspector.ts`：节点序列化脚本（遍历 `cc.director.getScene()`）+ 字段写回脚本
+  + 存为全局变量脚本（按 uuid 找到节点 / 按下标取它上面的组件，挂到页面的 `window.tempN`）
 - `assets-inspector.ts`：资源序列化脚本（遍历 `cc.assetManager.assets`）+ 释放脚本
 - 两者都用 `inspectedWindow.eval`，UI 都用左右分栏 + 搜索 + 轮询，复用 panel.ts 的状态管理
 
@@ -84,12 +85,14 @@ src/
   inject/load-trace.js          ★加载溯源钩子源码（纯 JS，一份源码两条注入路径）
   devtools/devtools.ts          chrome.devtools.panels.create 注册面板
   panel/
-    panel.ts                    ★入口：Tab切换/刷新/搜索/选中/编辑写回/轮询/预览缓存/动态图集/加载溯源
+    panel.ts                    ★入口：Tab切换/刷新/搜索/选中/编辑写回/存为全局变量/轮询/预览缓存/动态图集/加载溯源
     panel.css                   深色主题 + Tab + 分栏 + Inspector 控件 + 预览图 + 加载溯源
     tree.ts                     节点树渲染（选中/过滤/折叠保持/选中路径展开）
     details.ts                  节点详情：EDITABLE_FIELDS注册表 + 通用renderComponent
                                 + 组件展开状态持久化(expandedComps Set, 轮询刷新保持)
-    cocos-inspector.ts          节点序列化脚本 + 字段写回脚本(setNodeField)
+                                + 节点头部和每个组件头部的「存储为全局变量」按钮、已存变量名
+                                （面板状态 storedVars 在 panel.ts，key 见 details.ts 的 storeKey）
+    cocos-inspector.ts          节点序列化脚本 + 字段写回脚本(setNodeField) + 存为全局变量脚本(storeAsGlobal)
     assets-view.ts              资源视图：分组树(类型/bundle/远程/动态图集)+详情+预览图+释放按钮+「谁加载的」
     assets-inspector.ts         资源序列化脚本(含远程资源识别) + 释放脚本 + 预览图提取脚本
                                 (Texture/SpriteFrame/ImageAsset 预览 fetchAssetPreview
@@ -199,6 +202,19 @@ src/
 12. **点完会整体重绘的行，别用 Playwright 定位器去点**（自动化验证时）：行被 `replaceChildren` 换掉后，定位器的
     点击后置检查会超时，但点击其实已经生效。改用坐标点击（`tab.cua.click`）或在页面里派发事件。
     另外 `locator.fill('')` 是空操作，清空输入框要全选后删除。
+13. **详情面板里要跨轮询保留的反馈，必须记在模块级状态里**：轮询每轮 `rerenderDetails()` 都会 `replaceChildren`
+    重建详情 DOM，只写在 DOM 上的反馈（如按钮旁的「已存为 temp1」）下一轮就没了，状态栏文案也会被「轮询中」覆盖。
+    「存储为全局变量」的变量名记在 panel.ts 的 `storedVars`（key → 变量名；节点和每个组件各一个 key，
+    见 details.ts 的 `storeKey`），由 `renderDetails` 画到对应按钮旁；
+    存成功后主动 `rerenderDetails()` 一次让它立刻出现。**页面刷新/跳转时要清空**（挂了 `network.onNavigated`）：
+    重进同一个场景时节点的 uuid 不变，不清会显示已经失效的变量名。
+14. **往注入脚本的模板里塞 JSON，`String.replace` 的替换值要用函数给**（`str.replace('__PAYLOAD__', () => json)`）：
+    替换值是字符串时，里面的 `$$` / `$&` / `` $` `` / `$'` 会被 `replace` 当成特殊模式改写，不报错。
+    （`buildSetFieldScript` 仍是字符串替换的写法：往 Label/RichText 里写含 `$$`、`$&` 的文本会被改掉，尚未修。）
+15. **组件靠下标定位，不靠类名**：`ComponentInfo.index` 是它在节点 `components` 数组里的位置（序列化脚本下发），
+    「存储为全局变量」按下标取，再核对类名（面板里的下标是上次刷新时的，期间增删过组件就会错位）。
+    类名核对只能挡住"指到了别的类"，挡不住"指到了同类的另一个实例"。`getComponent('cc.X')` / `node.getComponent(cc.X)`
+    只按类名找，节点上有同类的多个组件时只会拿到第一个——写回脚本目前就是这样（已知限制）。
 
 ### ⚠️ 加载溯源钩子的引擎依据（3.5.2 源码 + 真实引擎包核实过）
 1. **引擎包里 `_global.cc = legacyCC` 在前**（`cocos/core/global-exports.ts`，预览用的 bundled/index.js 第 6465 行），
@@ -239,6 +255,9 @@ src/
 - 每个组件头部 enable 复选框
 - **组件展开/折叠跨轮询刷新保持**（模块级 `expandedComps` Set，切换节点清空避免串台）
 - 资源引用字段(spriteFrame/font)只读
+- **存储为全局变量**：节点头部 + 每个组件头部都有按钮，一键把该节点 / 该组件实例存成页面的 `window.temp1` / `temp2` …
+  （命名规则同 DevTools 的 Store as global variable；用 `in window` 判断占用，不覆盖已有的 `tempN`），Console 打一行提示，
+  之后可在 Console 里直接用；变量名显示在对应按钮旁，轮询刷新保持，页面跳转后清空
 
 ### 资源缓存 Tab
 - 遍历 cc.assetManager.assets，按类型/Bundle/**动态图集**/**远程**四种分组维度切换
@@ -261,7 +280,7 @@ src/
   🌐 远程 Bundle 每个一组（已加载的都列出，哪怕还没缓存资源），展开后首行是加载根地址
   `bundle.base`；🔗 URL 直载（loadRemote）归入最后一组。详情里 `source` 行标明来源，
   URL 直载显示完整地址，远程 Bundle 显示加载根地址。没有远程资源时显示占位
-- 资源详情面板（含 memory 行 + 预览图）+ 释放资源按钮(releaseAsset)
+- 资源详情面板（含 memory 行 + 预览图；uuid 显示完整值，窄面板下自动折行）+ 释放资源按钮(releaseAsset)
 - 搜索/轮询/分栏与节点树一致
 
 ### 加载溯源 Tab
@@ -322,6 +341,13 @@ src/
 - **（新功能）** 加载溯源 Tab：查某个资源是被哪次请求、经哪条依赖链加载的。钩子源码一份
   （`src/inject/load-trace.js`）、两条注入路径（面板 eval；`world: MAIN` 的 content script 记启动期，地址带
   `#loadtrace` 才启用）。资源缓存详情加「谁加载的」按钮。这是扩展里唯一用 content script 的地方
+- **（新功能）** 节点「存储为全局变量」：详情头部按钮，把选中的节点按 uuid 找到后挂到页面 `window.tempN`
+  （N 取 `window` 上未占用的最小序号，与 DevTools 同一套命名；`in` 判断，不覆盖已有的），Console 打一行提示。
+  变量名记在 panel.ts 的 `storedVars`，轮询重建详情后仍显示；`network.onNavigated` 时清空
+- **（新功能）** 组件也能「存储为全局变量」：序列化脚本给每个组件带上 `components` 数组下标（`ComponentInfo.index`），
+  存储脚本按下标取组件并核对类名（同名组件不取错、下标错位不存）；每个组件头部右侧一个按钮，变量名各记各的
+- **（改进）** 资源缓存详情显示完整 uuid（原来只显示前 8 位 + 后 4 位、完整值藏在悬停提示里）；动态图集子项的
+  源纹理 uuid 一并改成完整显示
 
 ## 已知限制 / 后续可做
 
@@ -341,6 +367,8 @@ src/
 - 未做资源快照导出（CSV/对比两次）
 - 未做 bundle 层级整包释放
 - 未做组件属性的"撤销/重做"
+- **同一个节点上有同类的多个组件时（如两个 Label），展开状态会串**：`expandedComps` 按组件类名做 key（见陷阱第 5 条），
+  轮询重建详情 DOM 后，展开其中一个，同名的也会一起展开。改成按下标做 key 即可，尚未修
 - **加载溯源的启动期记录只对 manifest `content_scripts.matches` 里的页面生效**（默认 localhost / 127.0.0.1 / file，
   且地址要带 `#loadtrace`）。别的域名刷新后要等面板来装钩子，状态栏会提示；要支持就把域名加进 matches。
   状态栏的"在不在匹配范围"是面板按 `chrome.runtime.getManifest()` 里的 matches 自己算的，只支持简单写法

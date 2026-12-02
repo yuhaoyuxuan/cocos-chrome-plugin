@@ -346,6 +346,24 @@ body {
   flex-wrap: wrap;
 }
 
+/* 详情头部的操作排：「存储为全局变量」按钮 + 已经存成的变量名 */
+.dh-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.stored-var {
+  padding: 1px 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ok);
+  background: #1e3a2a;
+}
+
 /* active 复选框 + name 输入框 */
 .check-row {
   display: inline-flex;
@@ -574,8 +592,20 @@ body {
 .comp-head {
   display: flex;
   align-items: center;
+  /* 组件名太长放不下时，右侧的存储按钮整组折到下一行 */
+  flex-wrap: wrap;
   gap: 8px;
   padding: 4px 8px;
+}
+
+/* 组件头右侧：「存储为全局变量」按钮 + 已经存成的变量名，靠右 */
+.comp-store {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .comp-name {

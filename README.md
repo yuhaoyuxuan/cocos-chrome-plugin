@@ -25,6 +25,10 @@
   - Layout：type(下拉)、spacing/padding(数字)
   - UIOpacity：opacity(数字)
   - 资源引用字段（spriteFrame/font 等）只读
+- **存储为全局变量**：节点头部和每个组件头部都有「存储为全局变量」按钮，一键把该节点 / 该组件实例存成页面的
+  全局变量 `temp1` / `temp2` …（命名规则同 DevTools 的 Store as global variable，自动跳过已占用的序号，不会覆盖
+  已有的 `tempN`），存完在 Console 里打一行提示；之后可以在 Console 里直接 `temp1.getComponent(cc.Sprite)`、
+  `temp2.string`。变量名显示在对应按钮旁，轮询刷新不丢；页面刷新或跳转后清空（变量随页面没了）
 - **搜索**：输入实时过滤树，保留命中项及其祖先链
 - **手动刷新**（顶部按钮或快捷键 `R`）：重置选中，获取全新状态
 - **轮询刷新**（可选）：勾选工具条「轮询」开关即开启定时刷新；间隔可调（0.5s/1s/2s/5s）。
@@ -51,7 +55,7 @@
 - **占用内存**：按资源类型估算（Texture=宽×高×字节/像素、AudioBuffer=样本数×声道×4、RenderTexture/ImageAsset=宽×高×4）；不可估算的类型（Material/JSON/Font 等）显示 `—`
 - **按内存排序**：工具条「排序」段控件可切「默认（加载顺序）/ 内存（组内按内存降序）」，memory=0 的资源沉到组底
 - 引用计数为 0 的资源置灰（可能可释放）；`(unbundled)` 组是无法判定 bundle 归属的资源，永远排在最后
-- **资源详情面板**：点选资源显示 类型/uuid/**bundle**/引用计数/依赖数/**估算内存**；远程资源额外显示来源和地址
+- **资源详情面板**：点选资源显示 类型/**完整 uuid**/**bundle**/引用计数/依赖数/**估算内存**；远程资源额外显示来源和地址
 - **纹理预览**：选中 **Texture/Texture2D/TextureCube/SpriteFrame/ImageAsset** 时，详情顶部显示缩略图（透明区用棋盘格背景，便于看清 alpha 通道）；SpriteFrame 按 `_rect` 裁剪只显示帧区域。压缩纹理（ASTC/ETC2 等非 HTML 图源）显示「无法提取预览」
 - **动态图集维度**：读取 `cc.internal.dynamicAtlasManager._atlases`，两级树展示——图集行（`🗺️ Atlas #N · 2048×2048 · 内存`）展开后是已合并的 SpriteFrame 子项（名称 + 源纹理名 + 帧区域）；图集按内存降序；项目未启用动态图集时显示占位；**清空按钮**调 `dynamicAtlasManager.reset()` 整包释放（引擎无法单个释放）
 - **动态图集预览**：选中图集时，详情顶部显示合并大纹理预览（棋盘格背景，能看到图集合并了哪些图）；GPU 回读失败时显示提示
@@ -189,6 +193,15 @@ Texture 直接用本体，ImageAsset（`loadRemote` 加载的远程图片）直�
 要给其他组件（Button/Mask/ScrollView 等）加可编辑字段，只需在注册表里加一行字段描述即可，
 无需改写回脚本（写回脚本已通用化，按 `<类名小写>.<字段>` 路径自动分发）。
 
+**存储为全局变量**：点按钮后扩展通过 `inspectedWindow.eval` 执行一段脚本（`storeAsGlobal`），按 uuid 从场景根
+找到节点；存的是组件时，再按它在节点 `components` 数组里的下标取（序列化时每个组件都带上了这个下标，所以节点上
+同名的多个组件也不会取错），并核对类名——面板里的下标是上次刷新时的，期间增删过组件的话下标会指到别的组件上，
+核对不上就不存。然后挂到 `window.tempN`——N 从 1 起取 `window` 上还没占用的最小序号（用 `in` 判断，已有的 `tempN`
+即使值是 `0` / `null` 也不会被覆盖），和 DevTools 的 Store as global variable 用同一套命名，两边存的互不冲突；存完在
+页面的 Console 里打一行 `[Cocos DevTools] 已存为全局变量 tempN`（组件的会标出组件名）。存成的变量名记在面板里
+（每个节点、每个组件各一份），轮询重建详情后仍显示在对应按钮旁；页面刷新或跳转时清空。
+节点 / 组件已被销毁（场景树里找不到）时状态栏提示，不会存。
+
 ## 目录结构
 
 ```
@@ -213,7 +226,7 @@ ZCodeProject/
         ├── panel.css         # 深色主题 + Tab + 左右分栏 + Inspector 控件样式
         ├── tree.ts           # 节点树渲染（选中/过滤/折叠保持）
         ├── details.ts        # 节点详情可编辑 Inspector（Node 变换 + 组件）
-        ├── cocos-inspector.ts# 节点序列化脚本 + 写回脚本
+        ├── cocos-inspector.ts# 节点序列化脚本 + 写回脚本 + 存为全局变量脚本
         ├── assets-inspector.ts# 资源序列化脚本 + 释放脚本
         ├── assets-view.ts    # 资源缓存视图（分组树 + 详情 + 释放）
         ├── load-trace-inspector.ts # 加载溯源的 eval 封装（安装钩子 / 查询 / 状态 / 带标记刷新）
@@ -266,6 +279,7 @@ npm run dev   # 等同 vite build --watch，文件改动后自动重新构建到
 | UITransform 区没出现 | 该节点无 UITransform 组件（3D 节点） |
 | 组件只显示类名没有属性 | 该组件不在硬编码白名单内；可在 `cocos-inspector.ts` 的 `COMP_PROPS` 里补充 |
 | 改完值刷新后又变回去 | 游戏脚本每帧覆盖了该值（如动画/Tween 在持续修改），非扩展问题 |
+| 点「存储为全局变量」提示找不到 | 节点或组件已被销毁，或者刷新之后节点上增删过组件、下标对不上了。面板里的树是上次刷新时的快照，点「刷新」后重新选中 |
 | 资源内存列显示 `—` | 该资源类型不可估算（Material/JSON/Font 等），仅 Texture/RenderTexture/ImageAsset/Audio 等精确估算 |
 | 内存值与实际偏差大 | 估算用引擎 `FormatSize` 算，压缩纹理按块计费正确；但仍不含 mipmap 链额外占用（mipmap 总量约原图 1.33 倍） |
 | 选中 Texture/SpriteFrame 没显示预览图 | 预览是懒加载，选中后异步提取需几百毫秒；压缩纹理（ASTC/ETC2）无法提取会显示「无法提取预览」 |
@@ -311,8 +325,8 @@ npm run dev   # 等同 vite build --watch，文件改动后自动重新构建到
 已实现：**Tab 切换**（节点树 ↔ 资源缓存 ↔ 加载溯源）；节点树（默认全折叠 + 选中路径自动展开）、左右分栏、
 可编辑 Node 属性（active/name/position/rotation/scale/layer）、可编辑 UITransform、
 可编辑组件属性（Sprite/Label/RichText/Widget/Layout/UIOpacity，含拾色器/下拉/复选框/文本）、
-每个组件 enable 复选框、组件展开状态跨轮询刷新保持、资源引用字段只读；
-资源缓存（按类型/bundle/**动态图集**/**远程**分组树、引用计数显示、**估算占用内存**、**按内存排序**、
+每个组件 enable 复选框、组件展开状态跨轮询刷新保持、资源引用字段只读、**存储为全局变量**（节点 / 组件，`temp1` / `temp2` …）；
+资源缓存（按类型/bundle/**动态图集**/**远程**分组树、引用计数显示、详情显示**完整 uuid**、**估算占用内存**、**按内存排序**、
 **Texture/SpriteFrame/ImageAsset 预览图**、资源详情、释放资源按钮、「谁加载的」按钮）；
 加载溯源（按路径 / uuid / URL 查某个资源被谁、经哪条依赖链加载的，入口调用栈，暂停 / 清空，
 `#loadtrace` 标记后从页面脚本执行前开始记录）；

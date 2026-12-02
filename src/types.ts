@@ -9,6 +9,8 @@ export interface ComponentInfo {
   enabled: boolean;
   /** 枚举到的常用属性键值表；未命中白名单的组件为空对象 */
   props: Record<string, unknown>;
+  /** 在节点 components 数组里的下标（「存储为全局变量」靠它精确定位，同名的多个组件也不会取错） */
+  index: number;
 }
 
 /** 三维向量（位置/旋转/缩放） */
@@ -81,6 +83,21 @@ export type NodeFieldPath = string;
 export interface SetFieldResult {
   ok: boolean;
   reason?: 'NO_CC' | 'NOT_FOUND' | 'NO_UITRANSFORM' | 'BAD_PATH';
+}
+
+/** 「存储为全局变量」的目标：节点本身；带 comp 时是该节点上的某个组件 */
+export interface StoreTarget {
+  uuid: string;
+  /** 组件在节点 components 数组里的下标 + 类名（类名用来校验下标取到的确实是它） */
+  comp?: { index: number; cls: string };
+}
+
+/** 把节点 / 组件存成页面全局变量（window.temp1 / temp2 …）的结果 */
+export interface StoreGlobalResult {
+  ok: boolean;
+  /** 存成的变量名，如 'temp1' */
+  name?: string;
+  reason?: 'NO_CC' | 'NOT_FOUND' | 'EVAL_FAILED';
 }
 
 /** 组件可编辑字段的控件类型 */

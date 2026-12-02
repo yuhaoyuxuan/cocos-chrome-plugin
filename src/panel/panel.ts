@@ -8,8 +8,13 @@ import {
   type AssetSortBy,
   type GroupBy,
 } from './assets-view';
-import { fetchSceneTree, setNodeField } from './cocos-inspector';
-import { renderDetails, type CommitHandler } from './details';
+import { fetchSceneTree, setNodeField, storeAsGlobal } from './cocos-inspector';
+import {
+  renderDetails,
+  storeKey,
+  type CommitHandler,
+  type StoreGlobalHandler,
+} from './details';
 import {
   clearLoadTrace,
   earlyCaptureApplies,
@@ -35,6 +40,7 @@ import type {
   NodeFieldPath,
   SerializedAsset,
   SerializedNode,
+  StoreGlobalResult,
   TreeData,
 } from '../types';
 
@@ -78,6 +84,9 @@ let filterText = '';
 let treeData: TreeData = null;
 let selectedUuid: string | null = null;
 const expanded = new Set<string>();
+/** 已经存成页面全局变量的目标：key（见 details.ts 的 storeKey）→ 变量名（temp1 / temp2 …）。
+ *  轮询会整体重建详情 DOM，变量名记在这里才能一直显示在按钮旁；页面跳转后清空（变量随页面没了） */
+const storedVars = new Map<string, string[]>();
 
 // 资源状态
 let assetSnap: AssetSnapshot | null = null;
@@ -170,7 +179,7 @@ function rerenderTree(): void {
 function rerenderDetails(): void {
   if (!detailsEl) return;
   const node = selectedUuid ? findNodeByUuid(treeData, selectedUuid) : null;
-  renderDetails(detailsEl, node, commitEdit);
+  renderDetails(detailsEl, node, commitEdit, storeGlobal, storedVars);
 }
 
 function handleSelect(node: SerializedNode): void {
@@ -305,6 +314,37 @@ const commitEdit: CommitHandler = async (uuid, path, value): Promise<boolean> =>
   setStatus('写回失败：' + (res.reason || '未知原因'), 'error');
   return false;
 };
+
+// ===== 存储为全局变量（节点树 Tab 专用：节点头部和每个组件头部都有按钮）=====
+const storeGlobal: StoreGlobalHandler = async (target): Promise<StoreGlobalResult> => {
+  const res = await storeAsGlobal(target);
+  const what = target.comp ? target.comp.cls + ' 组件' : '节点';
+  if (res.ok && res.name) {
+    const key = storeKey(target);
+    const names = storedVars.get(key);
+    if (names) names.push(res.name);
+    else storedVars.set(key, [res.name]);
+    setStatus(what + ' 已存为全局变量 ' + res.name + '，可在 Console 里直接使用', 'ok');
+    // 重渲染把变量名显示到按钮旁；用户可能已经切走了，或者正在编辑输入框
+    if (target.uuid === selectedUuid && !isDetailsEditing()) rerenderDetails();
+  } else {
+    setStatus('存储失败：' + storeFailMessage(res.reason, what), 'error');
+  }
+  return res;
+};
+
+function storeFailMessage(reason: StoreGlobalResult['reason'], what: string): string {
+  switch (reason) {
+    case 'NO_CC':
+      return '页面里没有 window.cc（不是 Cocos 页面，或引擎还没加载完）';
+    case 'NOT_FOUND':
+      return '场景里找不到这个 ' + what + '（可能已被销毁，刷新后重新选中）';
+    case 'EVAL_FAILED':
+      return '页面执行脚本时发生异常';
+    default:
+      return reason || '未知原因';
+  }
+}
 
 function updateLocalCache(uuid: string, path: NodeFieldPath, value: unknown): void {
   const node = findNodeByUuid(treeData, uuid);
@@ -774,5 +814,7 @@ bindTraceControls();
 bindSplitter(splitterEl, layoutEl, SPLIT_KEY, DEFAULT_SPLIT);
 bindSplitter(assetsSplitterEl, viewAssets, 'cocos-devtools:assets-split', 45);
 bindKeys();
+// 页面刷新或跳转后，之前存进页面的全局变量（temp1 …）都没了
+chrome.devtools.network.onNavigated.addListener(() => storedVars.clear());
 updatePlaceholder();
 void refresh();
